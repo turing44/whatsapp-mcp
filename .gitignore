@@ -1,0 +1,13 @@
+node_modules/
+private/
+*.log
+*.gpg
+*.tar*
+*.zip
+*.txt
+*.sqlite*
+*.json
+!package*.json
+.env*
+!config.example.json
+backups/

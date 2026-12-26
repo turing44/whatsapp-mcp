@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+cd -- "$(dirname -- "$0")"
+mkdir -p private
+chmod 700 private
+if [[ ${1:-} == show ]]; then
+    exec node src/cli.js "$@"
+fi
+exec 9>private/.lock
+flock -n 9 || { echo 'Proyecto ocupado. Detén el proceso activo antes de continuar.' >&2; exit 1; }
+if [[ ${1:-} == backup ]]; then
+    exec bash scripts/backup.sh
+fi
+exec node src/cli.js "$@"

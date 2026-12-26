@@ -1,0 +1,8 @@
+{
+  "timeZone": "Europe/Dublin",
+  "syncMinutes": 10,
+  "driveEnabled": false,
+  "chats": {
+    "prueba": { "drive": false }
+  }
+}

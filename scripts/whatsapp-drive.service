@@ -1,0 +1,14 @@
+[Unit]
+Description=Archivo personal de WhatsApp
+
+[Service]
+Type=simple
+ExecStart=%h/whatsapp-drive/wa listen
+Restart=on-abnormal
+RestartSec=30
+TimeoutStopSec=90
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target
