@@ -1,0 +1,29 @@
+x-base: &base
+  image: localhost/whatsapp-archivo:0.2.0
+  build: .
+  user: "${WA_UID:-1000}:${WA_GID:-1000}"
+  read_only: true
+  network_mode: "${WA_NETWORK:-bridge}"
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+  tmpfs: ["/tmp:size=16m,mode=1777"]
+
+services:
+  mcp:
+    <<: *base
+    command: ["serve"]
+    environment:
+      WA_CONTAINER: "1"
+    ports:
+      - "127.0.0.1:${WA_PORT:-8787}:8787"
+    volumes:
+      - ./private:/app/private:ro,z
+      - ./private/mcp:/app/private/mcp:rw,z
+  capture:
+    <<: *base
+    profiles: [capture]
+    command: ["listen"]
+    volumes:
+      - ./private:/app/private:rw,z
+    restart: on-failure:3

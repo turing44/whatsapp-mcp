@@ -1,0 +1,13 @@
+[Unit]
+Description=Consultas MCP de WhatsApp en modo de solo lectura
+
+[Service]
+Type=simple
+ExecStart=%h/whatsapp-drive/wa serve
+Restart=on-failure
+RestartSec=10
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

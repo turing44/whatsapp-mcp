@@ -9,6 +9,12 @@ const help = `./wa init                      Crea la configuración local
 ./wa import ALIAS RUTA [NOMBRE] Importa un TXT de WhatsApp (día/mes/año)
 ./wa export                    Genera archivos locales por día
 ./wa show ALIAS AAAA-MM-DD     Consulta un día en modo de solo lectura
+./wa mcp [--demo]              Inicia MCP local por entrada/salida estándar
+./wa preview                   Demo ficticia por túnel temporal de Cloudflare
+./wa setup https://DOMINIO     Configura el origen HTTPS del servidor remoto
+./wa serve [--demo]            Sirve MCP en 127.0.0.1 detrás del proxy HTTPS
+./wa code PROVEEDOR [--demo]   Autoriza chatgpt o claude desde la terminal
+./wa revoke [--demo]           Invalida los permisos remotos de ese modo
 ./wa status                    Muestra totales locales y pendientes
 ./wa google                    Autoriza Google Drive por navegador
 ./wa sync                      Sube cambios de chats autorizados
@@ -33,6 +39,7 @@ async function main() {
   if (command === 'init') {
     if (!existsSync(configFile)) copyFileSync('config.example.json', configFile)
     chmodSync(configFile, 0o600)
+    if (!existsSync('private/archive.sqlite')) openArchive('private/archive.sqlite').close()
     console.log('Configuración en', configFile)
     return
   }

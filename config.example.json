@@ -3,6 +3,6 @@
   "syncMinutes": 10,
   "driveEnabled": false,
   "chats": {
-    "prueba": { "drive": false }
+    "prueba": { "drive": false, "mcp": false }
   }
 }

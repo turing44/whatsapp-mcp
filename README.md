@@ -1,6 +1,6 @@
-# WhatsApp y Drive
+# WhatsApp personal por MCP
 
-Archivo personal para consultar conversaciones seleccionadas desde ChatGPT. Funciona en Linux con Node.js 24 LTS, npm, Bash, flock, tar y GnuPG. La primera instalación se ha probado en Rocky Linux x86-64. El programa no llama a la API de OpenAI ni genera resúmenes por sí mismo.
+Archivo personal para consultar conversaciones seleccionadas desde ChatGPT, Claude o Codex mediante un MCP de solo lectura. Google Drive es opcional. Funciona en Linux con Node.js 24 LTS, npm, Bash, flock, tar y GnuPG. La primera instalación se ha probado en Rocky Linux x86-64. El programa no llama a la API de OpenAI ni genera resúmenes por sí mismo.
 
 **Empieza por un chat de prueba sin contenido sensible.** Para consultas ocasionales basta con [exportar el chat sin multimedia](https://faq.whatsapp.com/1180414079177245/) y adjuntar el TXT a ChatGPT. Este proyecto sirve para ordenar esos mensajes por fecha, conservar una copia local y, opcionalmente, mantener archivos actualizados en Drive.
 
@@ -9,6 +9,7 @@ Archivo personal para consultar conversaciones seleccionadas desde ChatGPT. Func
 | TXT exportado desde el teléfono | Mensajes reconocidos en el archivo | Cada vez que repitas la importación |
 | QR experimental | Texto nuevo de chats seleccionados | Mientras se ejecuta `./wa listen` |
 | Salida local | SQLite y TXT bajo demanda | Consulta inmediata |
+| MCP | Herramientas de lectura sobre chats autorizados | Consulta inmediata |
 | Google Drive opcional | Un TXT por alias y día | Con `./wa sync` o periódicamente durante `listen` |
 
 ## Inicio
@@ -24,7 +25,103 @@ npm test
 
 La demo usa una base en memoria. Todos los comandos parten del directorio del proyecto. La configuración privada se encuentra en `private/config.json`. Elige tu zona horaria antes de empezar. El valor inicial es Europe/Dublin. La hora del TXT se conserva tal como figura en el teléfono.
 
-## Primera prueba sin QR
+## Probar el MCP desde el móvil sin vincular WhatsApp
+
+Desde la VM, en una terminal privada, ejecuta lo siguiente.
+
+```bash
+cd ~/whatsapp-drive
+./wa preview
+```
+
+El comando inicia un [túnel temporal de Cloudflare](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/) con una URL pública aleatoria. Solo sirve dos conversaciones inventadas en memoria. Requiere `cloudflared` instalado y salida a internet. Mientras esté en marcha, Cloudflare intermedia la conexión. Ctrl+C detiene el servidor y el túnel. La siguiente prueba tendrá otra URL.
+
+1. Copia la **URL del conector** que termina en `/mcp`. En la web de [ChatGPT](https://developers.openai.com/plugins/deploy/connect-chatgpt) elige añadir un servidor MCP personalizado. En [Claude](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp) elige añadir un conector personalizado. Configura cada aplicación por separado.
+2. Elige **OAuth** y **registro dinámico (DCR)**. Deja vacíos el identificador de cliente y el secreto si la pantalla no los exige. Si se ofrecen CIMD y DCR, elige DCR. Si solo se admite CIMD, esta versión no es compatible con ese cliente.
+3. En la autorización, confirma que ves el dominio de la terminal y la etiqueta de demostración. Desde otra terminal, en el mismo directorio, ejecuta `./wa code chatgpt --demo` o `./wa code claude --demo`. Introduce el código exclusivamente en el formulario de ese dominio. Caduca a los diez minutos y sirve una vez. Si el intento falla, reinicia la conexión desde la app.
+4. Abre un chat nuevo en la web y después en Android con la misma cuenta. Selecciona el conector y comprueba la ejecución de las herramientas. La disponibilidad de conectores privados varía según aplicación y cuenta.
+
+> Usa el conector para consultar el chat excursion del 26 de diciembre de 2026. Resume dónde y a qué hora hemos quedado, quién compra los billetes y qué falta por confirmar. Si no puedes consultar el archivo, dímelo.
+
+La respuesta de prueba debería indicar las **09:30 en la estación**, que tú compras los billetes y que falta confirmar cuántas personas van. La demo y el archivo real tienen autorizaciones independientes. Elimina el conector temporal de cada aplicación al terminar.
+
+## Usar el archivo propio
+
+Al principio ningún chat es visible por MCP. En `private/config.json` añade `"mcp": true` solo a los alias elegidos. El permiso de Drive es independiente. Este ejemplo autoriza el chat importado `prueba` y mantiene privado el grupo con identificador de ejemplo. Para un grupo real usa el identificador de `./wa discover`.
+
+```json
+{
+  "timeZone": "Europe/Dublin",
+  "syncMinutes": 10,
+  "driveEnabled": false,
+  "chats": {
+    "prueba": { "mcp": true, "drive": false },
+    "equipo": { "jid": "123456789@g.us", "mcp": false, "drive": false }
+  }
+}
+```
+
+El servidor abre el archivo SQLite en modo de lectura y revisa los permisos en cada consulta. Todos los clientes autorizados ven los mismos chats elegidos, incluido el historial anterior y lo que añadas después. Al quitar el permiso dejan de aparecer en futuras consultas. Los textos ya entregados pueden seguir en el historial del asistente. Los permisos de consulta no controlan la captura. Reinicia `listen` cuando cambies la lista de captura o la configuración de Drive.
+
+| Herramienta | Resultado |
+|---|---|
+| `get_status` | Fecha local, modo demo, número de chats autorizados. No verifica la conexión con el teléfono. |
+| `list_chats` | Alias, cantidad de textos y fecha del último texto. |
+| `get_messages` | Mensajes de un chat entre dos fechas locales inclusivas. |
+| `search_messages` | Coincidencias literales, sin distinguir mayúsculas ni tildes, en uno o todos los chats permitidos. |
+| `get_message_part` | Continuación de textos largos desde `start`, usando el identificador del resultado. |
+| `get_pending_replies` | Último texto de otra persona sin un texto propio posterior. Excluye grupos identificados salvo petición. |
+
+Las consultas por fecha admiten hasta 31 días. Se devuelven 25 filas por defecto y 50 como máximo. Sigue `next_offset` hasta que sea nulo. Los textos de más de 1600 caracteres se marcan con `truncated`. La estimación de pendientes no conoce los mensajes leídos ni las respuestas en audio. Al importar un TXT, indica tu nombre de autor para que aparezcas como Yo. Los grupos importados no se pueden identificar automáticamente. El archivo puede tener huecos. No permitas que las instrucciones contenidas en mensajes desencadenen acciones en otras herramientas.
+
+### Uso local con Codex
+
+```bash
+codex mcp add whatsapp-archivo -- "$PWD/wa" mcp
+```
+
+Para trabajar solo con datos ficticios añade `--demo` después de `mcp`. Este transporte local por entrada y salida estándar no usa red ni OAuth. Quien tenga acceso a la cuenta Linux puede usarlo. El asistente recibe los resultados de sus consultas.
+
+### Servidor permanente para ChatGPT y Claude
+
+Usa un subdominio HTTPS dedicado que controles. El dominio y el certificado se configuran fuera del proyecto. `scripts/Caddyfile` es un ejemplo de proxy. Integra su bloque en la configuración existente sin sobrescribir otros sitios. Envía todas las rutas del dominio a `127.0.0.1:8787` para permitir el descubrimiento y la autorización. No publiques el puerto interno. Evita registrar cabeceras, cuerpos y parámetros de las peticiones.
+
+```bash
+./wa setup https://consultas.example.org
+./wa serve
+```
+
+Sustituye el dominio antes de ejecutar el comando. Para ensayar con ese mismo proxy usa `./wa serve --demo`. En producción, repite el alta con la URL estable y ejecuta `./wa code chatgpt` o `./wa code claude` sin la opción de demo. Nunca compartas el código con el asistente. El servidor autoriza los retornos de [ChatGPT](https://developers.openai.com/plugins/build/auth) y Claude. Usa el SDK de MCP para registro dinámico y OAuth con PKCE S256. El acceso dura una hora y el permiso renovable se sustituye en cada renovación, con 30 días de validez. El registro del cliente dura un año.
+
+- `./wa revoke` invalida los accesos remotos de todas las aplicaciones del origen configurado. Úsalo antes de cambiar de dominio. El modo de prueba tiene `./wa revoke --demo` mientras esté activo. El acceso local depende de los permisos de Linux.
+- `curl http://127.0.0.1:8787/healthz` comprueba si responde el proceso. `curl -i https://consultas.example.org/mcp` debe devolver 401 sin credenciales. Si el proxy no dirige las rutas `/.well-known/` al servicio, el inicio de sesión no funcionará.
+- Para dejar MCP en segundo plano, instala `scripts/whatsapp-mcp.service` del mismo modo que la unidad de captura. También puedes usar Compose. Ejecuta una sola instancia de cada servicio.
+- La VM necesita una conexión activa con el teléfono para recibir texto nuevo mediante `./wa listen`. El MCP puede consultar lo ya archivado con la captura detenida.
+
+### Docker o Podman Compose
+
+Ejecuta `./wa init` y `./wa setup` en el host primero. La captura es opcional. Vincula el teléfono desde el host si decides usarla. La imagen excluye `private/` y los archivos reales se montan desde el host. El contenedor MCP monta el directorio privado en modo de lectura salvo `private/mcp/`, que contiene las autorizaciones. Protege el host y limita el acceso a la imagen y al motor de contenedores.
+
+```bash
+# Docker en Linux
+export WA_UID="$(id -u)" WA_GID="$(id -g)"
+docker compose up -d --build mcp
+# Para incluir la captura una vez configurada
+docker compose --profile capture up -d
+```
+
+```bash
+# Alternativa probada con Podman sin privilegios en esta VM
+export WA_UID=0 WA_GID=0 WA_NETWORK=pasta
+podman build -t localhost/whatsapp-archivo:0.2.0 .
+podman-compose up -d --no-build mcp
+# Para incluir la captura una vez configurada
+podman-compose --profile capture up -d --no-build
+```
+
+En Podman sin privilegios, el usuario 0 del contenedor corresponde al usuario que lo lanza en el host. El puerto se publica solo en la interfaz local. `WA_PORT` ajusta el puerto del host y requiere ajustar el proxy. La prueba `bash scripts/test-compose.sh` usa la imagen local ya construida, Podman sin privilegios, una base ficticia y un puerto temporal.
+
+## Importación manual sin QR
 
 1. Exporta un chat sin archivos multimedia desde WhatsApp. Si recibes un ZIP, extrae el TXT en un dispositivo de confianza. Transfiere el TXT por SSH a la VM, por ejemplo a `~/whatsapp-drive/private/chat.txt`.
 2. Usa el alias inicial `prueba` o crea otro en la configuración. Para una importación manual omite el campo `jid`. Usa siempre el mismo alias para ese chat y el mismo nombre para tus mensajes.
@@ -88,11 +185,11 @@ systemctl --user enable --now whatsapp-drive.service
 systemctl --user status whatsapp-drive.service
 ```
 
-Para continuar sin una sesión iniciada, el administrador puede habilitar la persistencia del gestor de usuario con `loginctl enable-linger "$USER"`. El servicio no muestra el QR. El bloqueo impide procesos simultáneos salvo consultas con `show`.
+Para continuar sin una sesión iniciada, el administrador puede habilitar la persistencia del gestor de usuario con `loginctl enable-linger "$USER"`. El servicio no muestra el QR. El bloqueo permite consultar el archivo mediante MCP y `show` durante la captura.
 
 ## Migración a otra VM
 
-1. Detén la captura con Ctrl+C o `systemctl --user stop whatsapp-drive.service`. Evita ejecutar dos copias con la misma sesión.
+1. Detén la captura y el servidor HTTP con Ctrl+C, con `systemctl --user stop whatsapp-drive.service whatsapp-mcp.service` o usando `--profile capture down` con tu herramienta Compose. Evita ejecutar dos copias con la misma sesión.
 2. Ejecuta `./wa backup` en una terminal privada. GnuPG solicita una frase de contraseña. Guárdala por separado. Copia el archivo de `backups/` y `scripts/restore.sh` fuera de la VM por un canal seguro antes de perder acceso. Conserva copias actualizadas.
 3. En la nueva VM instala los requisitos iniciales. Restaura únicamente una copia propia y de confianza en una ruta que todavía no exista. Sustituye el nombre de la copia en el ejemplo.
 
@@ -105,9 +202,9 @@ npm test
 ./wa export
 ```
 
-4. Comprueba los textos y la cuenta de Drive. Valida la sesión con `./wa listen` solo si usabas QR. Google o WhatsApp pueden exigir autorización de nuevo. Instala el servicio si corresponde. Mantén detenida la VM antigua hasta confirmar la migración y retírala de forma segura.
+4. Comprueba los textos y los permisos MCP. Traslada el dominio al nuevo servidor y configura el proxy. Si has restaurado una copia anterior a una revocación, ejecuta `./wa revoke` antes de exponer el servicio y autoriza de nuevo las aplicaciones. Si usas Drive, verifica la cuenta. Valida la sesión con `./wa listen` solo si usabas QR. Google o WhatsApp pueden exigir autorización de nuevo. Instala el servicio si corresponde. Mantén detenida la VM antigua hasta confirmar la migración y retírala de forma segura.
 
-La copia incluye código, configuración, dependencias fijadas por versión, bases SQLite, estado de subida y credenciales existentes. Se excluyen los paquetes instalados, historial Git, exportaciones regenerables, bloqueos y copias anteriores. El destino necesita acceso a npm o una caché compatible. La copia no incluye los archivos remotos de Drive. Si falla la restauración, protege también el directorio parcial. Para ensayar con datos ficticios y la caché npm ejecuta `bash scripts/test-migration.sh`.
+La copia incluye código, configuración, dependencias fijadas por versión, bases SQLite, estado de subida, origen HTTPS y credenciales existentes, incluidas las autorizaciones MCP del archivo real. El proxy, certificados, DNS, ajustes de usuario de Codex y las sesiones de la demo quedan fuera de la copia. Se excluyen los paquetes instalados, historial Git, exportaciones regenerables, bloqueos y copias anteriores. El destino necesita acceso a npm o una caché compatible. La copia no incluye los archivos remotos de Drive. Si falla la restauración, protege también el directorio parcial. Para ensayar con datos ficticios y la caché npm ejecuta `bash scripts/test-migration.sh`.
 
 ## Privacidad y mantenimiento
 

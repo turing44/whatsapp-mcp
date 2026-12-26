@@ -23,6 +23,7 @@ export function validate(config) {
   const seen = new Set()
   for (const [alias, chat] of Object.entries(config.chats)) {
     check(/^[a-z0-9][a-z0-9_-]{0,47}$/.test(alias) &&
+      (chat?.mcp === undefined || typeof chat.mcp === "boolean") &&
       typeof chat?.drive === 'boolean', 'Usa alias de 1 a 48 caracteres (a-z, 0-9, _ o -) y drive booleano.')
     if (chat.jid !== undefined) {
       check(typeof chat.jid === 'string' && jidPattern.test(chat.jid) && !seen.has(chat.jid),

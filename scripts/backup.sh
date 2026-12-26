@@ -16,8 +16,9 @@ else
     exec 3<&0
     options+=(--batch --passphrase-fd 3)
 fi
-tar -czf - --exclude='private/.lock' --exclude='private/export' --exclude='*.tmp' \
-    .gitignore package.json package-lock.json config.example.json README.md wa src test scripts private |
+tar -czf - --exclude='private/.*lock' --exclude='private/mcp/.*' --exclude='private/mcp/demo-auth.sqlite*' \
+    --exclude='private/export' --exclude='*.tmp' \
+    .gitignore .dockerignore Dockerfile compose.yaml package.json package-lock.json config.example.json README.md wa src test scripts private |
     gpg "${options[@]}" --symmetric --cipher-algo AES256 --output "$file.part"
 mv --no-clobber "$file.part" "$file"
 [[ ! -e "$file.part" ]]

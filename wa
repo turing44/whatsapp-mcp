@@ -1,15 +1,31 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/bin/sh
+set -eu
 umask 077
 cd -- "$(dirname -- "$0")"
 mkdir -p private
+case ${1:-} in
+    mcp) exec node src/mcp/main.js "$@" ;;
+    serve|preview|setup|code|revoke)
+        mkdir -p private/mcp
+        exec 8>private/mcp/.auth-lock
+        flock -sn 8 || { echo 'Copia de seguridad en curso.' >&2; exit 1; }
+        case $1 in
+            serve|preview|setup)
+                exec 9>private/mcp/.http-lock
+                flock -n 9 || { echo 'Detén primero el servidor HTTP activo.' >&2; exit 1; }
+                ;;
+        esac
+        exec node src/mcp/main.js "$@"
+        ;;
+    show) exec node src/cli.js "$@" ;;
+esac
 chmod 700 private
-if [[ ${1:-} == show ]]; then
-    exec node src/cli.js "$@"
-fi
 exec 9>private/.lock
 flock -n 9 || { echo 'Proyecto ocupado. Detén el proceso activo antes de continuar.' >&2; exit 1; }
-if [[ ${1:-} == backup ]]; then
+if [ "${1:-}" = backup ]; then
+    mkdir -p private/mcp
+    exec 8>private/mcp/.auth-lock
+    flock -n 8 || { echo 'Detén el servidor HTTP antes de hacer la copia.' >&2; exit 1; }
     exec bash scripts/backup.sh
 fi
 exec node src/cli.js "$@"
