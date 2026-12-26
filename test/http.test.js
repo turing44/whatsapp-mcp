@@ -32,6 +32,11 @@ async function start(t) {
 }
 test('Descubrimiento MCP y OAuth público sin acceso anónimo ni retornos arbitrarios',async t=>{
   const {get,register}=await start(t)
+  const home=await get('/')
+  assert.equal(home.status,200)
+  const html=await home.text()
+  assert.ok(html.includes(resource))
+  assert.doesNotMatch(html,/<form|<input|excursion|billetes/)
   const unauthorized=await get('/mcp',{method:'POST'})
   assert.equal(unauthorized.status,401)
   assert.ok(unauthorized.headers.get('www-authenticate').includes(origin+'/.well-known/oauth-protected-resource/mcp'))
@@ -42,6 +47,33 @@ test('Descubrimiento MCP y OAuth público sin acceso anónimo ni retornos arbitr
   assert.equal((await register('https://chatgpt.com/connector_platform_oauth_redirect')).status,201)
   assert.equal((await register('https://example.net/callback')).status,400)
   assert.equal((await get('/mcp',{headers:{origin:'https://example.net'}})).status,403)
+})
+
+test('El formulario conserva el origen sin aceptar Origin nulo y permite corregir el código en la misma pestaña',async t=>{
+  const {store,get,register}=await start(t)
+  const redirect_uri=redirects.chatgpt
+  const {client_id}=await (await register(redirect_uri)).json()
+  const params=new URLSearchParams({client_id,redirect_uri,response_type:'code',
+    code_challenge_method:'S256',code_challenge:randomBytes(32).toString('base64url')})
+  const form=await get('/authorize?'+params)
+  assert.equal(form.headers.get('referrer-policy'),'strict-origin')
+  const ticket=(await form.text()).match(/name="ticket" value="([^"]+)"/)[1]
+  const cookie=form.headers.get('set-cookie').split(';')[0]
+  const second=await get('/authorize?'+params,{headers:{cookie}})
+  assert.equal(second.headers.get('set-cookie').split(';')[0],cookie)
+  const pass=store.issue('chatgpt')
+  const submit=(value,headers={origin,cookie})=>get('/approve',{
+    method:'POST',headers,body:new URLSearchParams({ticket,pass:value})
+  })
+  for (const headers of [{origin:'null',cookie},{origin:'https://otro.example',cookie},{cookie},{origin}]) {
+    assert.equal((await submit(pass,headers)).status,403)
+  }
+  const retry=await submit('incorrecto')
+  assert.equal(retry.status,403)
+  assert.equal(retry.headers.get('referrer-policy'),'strict-origin')
+  assert.ok((await retry.text()).includes(ticket))
+  assert.equal((await submit(' '+pass+' ')).status,303)
+  assert.equal((await submit(store.issue('chatgpt'))).status,403)
 })
 
 for (const [platform,redirect_uri] of Object.entries(redirects)) {

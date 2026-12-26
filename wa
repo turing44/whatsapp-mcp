@@ -6,12 +6,17 @@ mkdir -p private
 case ${1:-} in
     mcp) exec node src/mcp/main.js "$@" ;;
     serve|preview|setup|code|revoke)
-        mkdir -p private/mcp
-        exec 8>private/mcp/.auth-lock
+        state=private/mcp
+        if [ "$1" = preview ]; then state="private/.demo-$(id -u)"; fi
+        for arg in "$@"; do
+            if [ "$arg" = --demo ]; then state="private/.demo-$(id -u)"; fi
+        done
+        mkdir -p "$state"
+        exec 8>"$state/.auth-lock"
         flock -sn 8 || { echo 'Copia de seguridad en curso.' >&2; exit 1; }
         case $1 in
             serve|preview|setup)
-                exec 9>private/mcp/.http-lock
+                exec 9>"$state/.http-lock"
                 flock -n 9 || { echo 'Detén primero el servidor HTTP activo.' >&2; exit 1; }
                 ;;
         esac

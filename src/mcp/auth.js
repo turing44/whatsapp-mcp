@@ -49,28 +49,53 @@ export function openAuth(path,origin,demo) {
   return { put,read,issue,revoke,close:()=>db.close() }
 }
 
-function consent(platform,ticket,demo) {
+function page(body) {
   return `<!doctype html><html lang="es"><meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Autorizar consultas</title>
+  <title>WhatsApp · Consultas MCP</title>
   <style>body{font:18px/1.5 system-ui;background:#f1f5f4;color:#142f29;margin:8vh auto;max-width:29em;padding:1em}
   main{background:white;border-radius:20px;padding:1.5em}h1{font-size:1.45em}code{overflow-wrap:anywhere}
   input,button{box-sizing:border-box;font:inherit;width:100%;margin-top:.6em;border:1px solid #197458;border-radius:8px;padding:.65em}
-  button{background:#125b48;color:white;cursor:pointer}</style>
-  <main><strong>${demo?'DEMOSTRACIÓN · DATOS FICTICIOS':'ARCHIVO PERSONAL · SOLO LECTURA'}</strong>
+  button{background:#125b48;color:white;cursor:pointer} [role=alert]{color:#a12716}</style>
+  <main>${body}</main></html>`
+}
+
+function consent(platform,ticket,demo,error='') {
+  return page(`<strong>${demo?'DEMOSTRACIÓN · DATOS FICTICIOS':'ARCHIVO PERSONAL · SOLO LECTURA'}</strong>
   <h1>Conectar ${platform==='chatgpt'?'ChatGPT':'Claude'}</h1>
   <p>Permitirás que consulte el texto de ${demo?'dos chats de ejemplo':'todos los chats que habilites para MCP, también en el futuro'}. Podrá mantener el acceso hasta que lo revoques.</p>
-  <p>Continúa solo si iniciaste la conexión en tu cuenta. Ejecuta en la VM</p>
+  <p>Continúa solo si iniciaste la conexión en tu cuenta. ${demo?'En la terminal de la demo puedes escribir <code>'+platform+'</code> y pulsar Intro. ':''}En otra terminal de la VM puedes ejecutar</p>
   <p><code>./wa code ${platform}${demo?' --demo':''}</code></p>
   <form method="post" action="/approve" autocomplete="off">
   <input type="hidden" name="ticket" value="${ticket}">
-  <label>Código temporal de la terminal<input required name="pass" type="password" maxlength="32" autocomplete="one-time-code"></label>
+  ${error?'<p role="alert">'+error+'</p>':''}
+  <label>Código temporal de la terminal<input required name="pass" type="password" maxlength="64" autocomplete="one-time-code" autocapitalize="off" spellcheck="false"></label>
   <button>Autorizar la lectura</button></form>
-  <small>Para cancelar, cierra esta ventana. No pegues el código en un chat.</small></main></html>`
+  <small>Para cancelar, cierra esta ventana. No pegues el código en un chat.</small>`)
+}
+
+function formHeaders(res) {
+  // Con no-referrer, Chromium envía Origin: null en el POST de un formulario.
+  // strict-origin conserva el origen sin exponer la ruta ni los parámetros OAuth.
+  res.set('Referrer-Policy','strict-origin')
+  res.set('Content-Security-Policy',"default-src 'none'; form-action 'self' https://chatgpt.com https://claude.ai; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
+  return res.type('html')
+}
+
+function browserCookie(req) {
+  return /(?:^|; *)__Host-wa=([\w-]{43})(?:;|$)/.exec(req.headers.cookie || '')?.[1]
 }
 
 export function secure(app,store,origin,demo) {
   const resource = new URL('/mcp',origin)
+  app.get('/',(_req,res)=>{
+    formHeaders(res).send(page(`<strong>${demo?'DEMOSTRACIÓN · DATOS FICTICIOS':'SOLO LECTURA'}</strong>
+      <h1>Servidor MCP disponible</h1>
+      <p>Usa esta URL al añadir el conector en ChatGPT o Claude.</p>
+      <p><code>${resource.href}</code></p>
+      <p>Selecciona OAuth con registro dinámico (DCR). La aplicación abrirá el formulario de autorización.</p>
+      <p>Si ya lo tienes abierto, vuelve a esa pestaña e introduce allí el código.</p>`))
+  })
   function validate(resourceParam,requested) {
     if (resourceParam && resourceParam.href !== resource.href) throw new InvalidTargetError('Recurso incorrecto')
     if (requested?.some(s => !scopes.includes(s))) throw new InvalidScopeError('Solo lectura')
@@ -106,12 +131,12 @@ export function secure(app,store,origin,demo) {
     async authorize(client,params,res) {
       validate(params.resource,params.scopes)
       const ticket = secret()
-      const browser = secret()
+      // Dos autorizaciones en el mismo navegador pueden coexistir.
+      const browser = browserCookie(res.req) ?? secret()
       const platform = destination(params.redirectUri)
       store.put('ticket',ticket,600,{ platform,clientId:client.client_id,params,browser:sha(browser) })
       res.cookie('__Host-wa',browser,{ secure:true,httpOnly:true,sameSite:'lax',path:'/',maxAge:600000 })
-      res.set('Content-Security-Policy',"default-src 'none'; form-action 'self' https://chatgpt.com https://claude.ai; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
-      res.type('html').send(consent(platform,ticket,demo))
+      formHeaders(res).send(consent(platform,ticket,demo))
     },
     async challengeForAuthorizationCode(client,code) {
       return grant('code',client,code).challenge
@@ -140,12 +165,23 @@ export function secure(app,store,origin,demo) {
   }
   app.post('/approve',express.urlencoded({ extended:false, limit:'2kb',inflate:false }),(req,res)=>{
     const { ticket,pass } = req.body ?? {}
-    const browser = /(?:^|; *)__Host-wa=([\w-]+)/.exec(req.headers.cookie || '')?.[1]
-    const pending = store.read('ticket',ticket,true)
-    if (req.headers.origin !== origin || !pending || !browser || sha(browser)!==pending.browser ||
-      typeof pass !== 'string' || sha(pass)!==store.read('pass',pending.platform)) {
-      return res.status(403).type('text').send('Acceso denegado. Reinicia la conexión desde tu aplicación.')
+    const reject = message => res.status(403).type('text').send(message)
+    if (req.headers.origin !== origin) {
+      return reject('No se pudo verificar el origen. Abre de nuevo el conector en el navegador habitual, sin cambiar de dominio.')
     }
+    const pending = store.read('ticket',ticket)
+    if (!pending) return reject('Formulario caducado o ya utilizado. Vuelve a conectar desde la aplicación.')
+    const browser = browserCookie(req)
+    if (!browser || sha(browser)!==pending.browser) {
+      return reject('Falta la cookie de sesión. Permite cookies y reinicia la conexión en el mismo navegador.')
+    }
+    const expected = store.read('pass',pending.platform)
+    if (!expected || typeof pass !== 'string' || sha(pass.trim().toLowerCase())!==expected) {
+      const error = !expected ? 'Genera un código nuevo para esta aplicación. El anterior puede haber caducado o haberse usado.' :
+        'El código no coincide. Pega el último generado para esta aplicación y este dominio.'
+      return formHeaders(res.status(403)).send(consent(pending.platform,ticket,demo,error))
+    }
+    store.read('ticket',ticket,true)
     store.read('pass',pending.platform,true)
     const { params,clientId } = pending
     const code = secret()

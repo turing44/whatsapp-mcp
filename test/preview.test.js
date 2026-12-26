@@ -29,6 +29,9 @@ exec sleep 20
   const {readFileSync}=await import('node:fs')
   const url=readFileSync(dir+'/destino','utf8').trim()
   assert.match(url,/^http:\/\/127\.0\.0\.1:\d+$/)
+  const active=dir+'/private/.demo-'+process.getuid()+'/.mcp-active'
+  assert.equal(readFileSync(active,'utf8'),'https://prueba-local.trycloudflare.com')
+  assert.match(await (await fetch(url)).text(),/Servidor MCP disponible/)
   const endpoint=await fetch(url+'/.well-known/oauth-protected-resource/mcp')
   assert.equal((await endpoint.json()).resource,'https://prueba-local.trycloudflare.com/mcp')
   assert.equal((await fetch(url+'/mcp')).status,401)
@@ -37,5 +40,5 @@ exec sleep 20
   const exited=once(proc,'exit')
   proc.kill('SIGTERM')
   assert.equal((await exited)[0],0)
-  assert.ok(!existsSync(dir+'/private/mcp/.demo-active'))
+  assert.ok(!existsSync(active))
 })

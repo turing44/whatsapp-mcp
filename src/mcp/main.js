@@ -12,8 +12,15 @@ import { openAuth } from './auth.js'
 const [command,...args] = process.argv.slice(2)
 const demo = command==='preview' || args.includes('--demo')
 const file = 'private/mcp/origin'
-const active = demo ? 'private/mcp/.demo-active' : 'private/mcp/.mcp-active'
-const authFile = demo ? 'private/mcp/demo-auth.sqlite' : 'private/mcp/auth.sqlite'
+const state = demo ? 'private/.demo-'+process.getuid() : 'private/mcp'
+const active = state+'/.mcp-active'
+const authFile = state+'/auth.sqlite'
+
+function showCode(store,platform,origin) {
+  const code = store.issue(platform)
+  console.log('Comprueba que el formulario abierto por la aplicación tiene este dominio:',new URL(origin).host)
+  console.log('Código de un solo uso para '+platform+' (10 minutos):',code)
+}
 
 function https(value) {
   check(/^https:\/\/[a-z0-9.-]+(:\d{1,5})?\/?$/.test(value) && new URL(value).hostname.includes('.'),
@@ -54,7 +61,7 @@ async function serve() {
   const preview = command==='preview'
   const source = openSource(demo)
   const port = preview ? 0 : Number(process.env.WA_PORT ?? 8787)
-  let app,store,tunnel,started=false
+  let app,store,tunnel,terminal,started=false
   const http = createServer({requestTimeout:30000,headersTimeout:12000},(req,res)=>{
     if (app) app(req,res)
     else res.writeHead(503).end()
@@ -84,10 +91,22 @@ async function serve() {
     started=true
     console.error(demo ? 'MCP DE PRUEBA · datos ficticios' : 'MCP de lectura · solo chats con mcp=true')
     console.error('URL del conector:',origin+'/mcp')
-    console.error('OAuth con registro dinámico (DCR). Para autorizar, abre otra terminal.')
+    console.error('OAuth con registro dinámico (DCR). Abre la autorización desde la aplicación.')
+    if (demo && process.stdin.isTTY && process.stdout.isTTY) {
+      console.error('Para obtener el código, escribe chatgpt o claude aquí y pulsa Intro. Ctrl+C detiene la demo.')
+      terminal = createInterface({input:process.stdin,output:process.stdout})
+      terminal.once('SIGINT',stop)
+      terminal.on('line',line=>{
+        const platform=line.trim().toLowerCase()
+        if (platform==='chatgpt' || platform==='claude') showCode(store,platform,origin)
+        else console.error('Escribe chatgpt o claude y pulsa Intro.')
+      })
+    }
+    console.error('También puedes usar otra terminal con el mismo usuario:')
     for (const platform of ['chatgpt','claude']) console.error('./wa code '+platform+(demo?' --demo':''))
     await stopped
   } finally {
+    terminal?.close()
     tunnel?.kill()
     http.close()
     http.closeAllConnections()
@@ -107,7 +126,7 @@ async function main() {
     console.log('Origen guardado. Configura el proxy HTTPS hacia 127.0.0.1:8787.')
   } else if (command==='code' || command==='revoke') {
     const path = command==='revoke' && !demo && !existsSync(active) ? file : active
-    check(existsSync(path),'Inicia el servidor correspondiente antes de autorizar.')
+    check(existsSync(path),'Inicia el servidor correspondiente y usa la misma cuenta de Linux en ambas terminales.')
     const origin = https(readFileSync(path,'utf8').trim())
     const store = openAuth(authFile,origin,demo)
     try {
@@ -116,9 +135,7 @@ async function main() {
         console.log('Accesos revocados para',origin,demo?'(demo)':'(archivo)')
       } else {
         check(process.stdout.isTTY,'Muestra el código únicamente en una terminal privada.')
-        const code = store.issue(params[0])
-        console.log('Verifica el dominio en el navegador:',origin)
-        console.log('Código de un solo uso, válido durante 10 minutos:',code)
+        showCode(store,params[0],origin)
       }
     } finally { store.close() }
   } else {

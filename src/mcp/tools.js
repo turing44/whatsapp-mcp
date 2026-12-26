@@ -79,7 +79,7 @@ function query(db, policy, args, filter = '') {
 }
 
 export function createTools(source) {
-  const server = new McpServer({ name:'whatsapp-archivo',version:'0.2.0' }, { instructions })
+  const server = new McpServer({ name:'whatsapp-archivo',version:'0.2.1' }, { instructions })
   const { db } = source
   function tool(name,description,inputSchema,run) {
     server.registerTool(name,{ description,inputSchema,annotations },async args => {

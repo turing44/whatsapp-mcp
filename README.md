@@ -36,14 +36,16 @@ cd ~/whatsapp-drive
 
 El comando inicia un [túnel temporal de Cloudflare](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/) con una URL pública aleatoria. Solo sirve dos conversaciones inventadas en memoria. Requiere `cloudflared` instalado y salida a internet. Mientras esté en marcha, Cloudflare intermedia la conexión. Ctrl+C detiene el servidor y el túnel. La siguiente prueba tendrá otra URL.
 
-1. Copia la **URL del conector** que termina en `/mcp`. En la web de [ChatGPT](https://developers.openai.com/plugins/deploy/connect-chatgpt) elige añadir un servidor MCP personalizado. En [Claude](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp) elige añadir un conector personalizado. Configura cada aplicación por separado.
+1. Deja la terminal abierta. Copia la nueva **URL del conector** que termina en `/mcp`. Al abrir el dominio sin esa ruta en el navegador verás «Servidor MCP disponible». El formulario solo se abre desde la aplicación. En la web de [ChatGPT](https://developers.openai.com/plugins/deploy/connect-chatgpt) elige añadir un servidor MCP personalizado. En [Claude](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp) elige añadir un conector personalizado. Configura cada aplicación por separado.
 2. Elige **OAuth** y **registro dinámico (DCR)**. Deja vacíos el identificador de cliente y el secreto si la pantalla no los exige. Si se ofrecen CIMD y DCR, elige DCR. Si solo se admite CIMD, esta versión no es compatible con ese cliente.
-3. En la autorización, confirma que ves el dominio de la terminal y la etiqueta de demostración. Desde otra terminal, en el mismo directorio, ejecuta `./wa code chatgpt --demo` o `./wa code claude --demo`. Introduce el código exclusivamente en el formulario de ese dominio. Caduca a los diez minutos y sirve una vez. Si el intento falla, reinicia la conexión desde la app.
+3. En la autorización, confirma que ves el dominio de la terminal y la etiqueta de demostración. En la misma terminal en la que se ejecuta la demo, escribe `chatgpt` o `claude` y pulsa Intro. También puedes ejecutar `./wa code chatgpt --demo` o `./wa code claude --demo` desde otra terminal con el mismo usuario de Linux, en el mismo directorio. Introduce el último código generado para esa aplicación exclusivamente en su formulario. Caduca a los diez minutos y sirve una vez. Si te equivocas puedes volver a pegarlo en la misma pestaña. Si caduca el formulario, reinicia la autorización desde la app.
 4. Abre un chat nuevo en la web y después en Android con la misma cuenta. Selecciona el conector y comprueba la ejecución de las herramientas. La disponibilidad de conectores privados varía según aplicación y cuenta.
 
 > Usa el conector para consultar el chat excursion del 26 de diciembre de 2026. Resume dónde y a qué hora hemos quedado, quién compra los billetes y qué falta por confirmar. Si no puedes consultar el archivo, dímelo.
 
 La respuesta de prueba debería indicar las **09:30 en la estación**, que tú compras los billetes y que falta confirmar cuántas personas van. La demo y el archivo real tienen autorizaciones independientes. Elimina el conector temporal de cada aplicación al terminar.
+
+Al actualizar el proyecto, detén la demo antigua con Ctrl+C y registra la URL nueva. Usa siempre tu usuario normal, sin sudo. La demo guarda las autorizaciones de prueba por usuario en `private/.demo-UID/`, excluido de las copias. Para comprobar los formularios localmente con Chromium, ejecuta `node scripts/browser-check.mjs` con OpenSSL, el módulo opcional `playwright-core` accesible y `CHROMIUM_PATH` apuntando al ejecutable. Esta comprobación intercepta el retorno antes de contactar con los proveedores.
 
 ## Usar el archivo propio
 
@@ -113,7 +115,7 @@ docker compose --profile capture up -d
 ```bash
 # Alternativa probada con Podman sin privilegios en esta VM
 export WA_UID=0 WA_GID=0 WA_NETWORK=pasta
-podman build -t localhost/whatsapp-archivo:0.2.0 .
+podman build -t localhost/whatsapp-archivo:0.2.1 .
 podman-compose up -d --no-build mcp
 # Para incluir la captura una vez configurada
 podman-compose --profile capture up -d --no-build
