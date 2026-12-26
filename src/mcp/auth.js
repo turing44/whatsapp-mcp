@@ -19,12 +19,16 @@ function destination(uri) {
 }
 
 // Almacén separado del archivo. Cada origen HTTPS y cada modo tienen concesiones independientes.
-export function openAuth(path,origin,demo) {
+export function validProfile(id) {
+  return typeof id==='string' && /^[a-z][a-z0-9-]{0,23}$/.test(id)
+}
+
+export function openAuth(path,origin,demo,family=false) {
   const db = new DatabaseSync(path,{timeout:3000})
   db.exec(`PRAGMA secure_delete=ON;
     CREATE TABLE IF NOT EXISTS auth (realm TEXT, kind TEXT, hash TEXT, expires INTEGER, data TEXT,
       PRIMARY KEY(realm,kind,hash))`)
-  const realm = origin + (demo ? '/demo' : '/real')
+  const realm = origin + (demo ? '/demo' : family ? '/family' : '/real')
   const put = (kind,key,ttl,value) => {
     db.prepare('DELETE FROM auth WHERE expires<=?').run(now())
     db.prepare('INSERT OR REPLACE INTO auth VALUES (?,?,?,?,?)')
@@ -37,16 +41,37 @@ export function openAuth(path,origin,demo) {
       .get(realm,kind,sha(key),now())
     return row && JSON.parse(row.data)
   }
-  function issue(platform) {
+  // El servidor y la terminal de administración pueden escribir a la vez.
+  // El consumo de una concesión y la entrega de la siguiente deben ser atómicos.
+  function transaction(fn) {
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      const result = fn()
+      db.exec('COMMIT')
+      return result
+    } catch (error) {
+      db.exec('ROLLBACK')
+      throw error
+    }
+  }
+  function issue(platform,profile=null) {
     check(['chatgpt','claude'].includes(platform),'Elige chatgpt o claude.')
+    check(family ? validProfile(profile) : profile===null,'Indica un perfil válido.')
     const pass = randomBytes(16).toString('hex')
-    put('pass',platform,600,sha(pass))
+    db.prepare(`DELETE FROM auth WHERE realm=? AND kind='pass'
+      AND json_extract(data,'$.platform')=? AND json_extract(data,'$.profile') IS ?`)
+      .run(realm,platform,profile)
+    put('pass',platform+':'+pass,600,{platform,profile})
     return pass
   }
-  function revoke() {
-    db.prepare('DELETE FROM auth WHERE realm=? AND kind!=?').run(realm,'client')
+  function revoke(profile=null) {
+    if (family) {
+      check(validProfile(profile),'Indica el perfil que quieres revocar.')
+      db.prepare(`DELETE FROM auth WHERE realm=? AND kind IN ('pass','code','refresh','access')
+        AND json_extract(data,'$.profile')=?`).run(realm,profile)
+    } else db.prepare('DELETE FROM auth WHERE realm=? AND kind!=?').run(realm,'client')
   }
-  return { put,read,issue,revoke,close:()=>db.close() }
+  return { put,read,issue:(...args)=>transaction(()=>issue(...args)),revoke,family,transaction,close:()=>db.close() }
 }
 
 function page(body) {
@@ -60,15 +85,16 @@ function page(body) {
   <main>${body}</main></html>`
 }
 
-function consent(platform,ticket,demo,error='') {
+function consent(platform,ticket,demo,family,error='') {
   return page(`<strong>${demo?'DEMOSTRACIÓN · DATOS FICTICIOS':'ARCHIVO PERSONAL · SOLO LECTURA'}</strong>
   <h1>Conectar ${platform==='chatgpt'?'ChatGPT':'Claude'}</h1>
-  <p>Permitirás que consulte el texto de ${demo?'dos chats de ejemplo':'todos los chats que habilites para MCP, también en el futuro'}. Podrá mantener el acceso hasta que lo revoques.</p>
+  <p>Permitirás que consulte el texto de ${demo?'dos chats de ejemplo':family?'los chats habilitados del perfil asociado a tu código, también los que habilites en el futuro':'todos los chats que habilites para MCP, también en el futuro'}. Podrá mantener el acceso hasta que lo revoques.</p>
   <p>Continúa solo si iniciaste la conexión en tu cuenta. ${demo?'En la terminal de la demo puedes escribir <code>'+platform+'</code> y pulsar Intro. ':''}En otra terminal de la VM puedes ejecutar</p>
-  <p><code>./wa code ${platform}${demo?' --demo':''}</code></p>
+  <p><code>${family?'./familia codigo PERFIL '+platform:'./wa code '+platform+(demo?' --demo':'')}</code></p>
   <form method="post" action="/approve" autocomplete="off">
   <input type="hidden" name="ticket" value="${ticket}">
   ${error?'<p role="alert">'+error+'</p>':''}
+  ${family?'<label>Tu perfil familiar<input required name="profile" maxlength="24" autocomplete="off" autocapitalize="off" spellcheck="false"></label>':''}
   <label>Código temporal de la terminal<input required name="pass" type="password" maxlength="64" autocomplete="one-time-code" autocapitalize="off" spellcheck="false"></label>
   <button>Autorizar la lectura</button></form>
   <small>Para cancelar, cierra esta ventana. No pegues el código en un chat.</small>`)
@@ -107,12 +133,13 @@ export function secure(app,store,origin,demo) {
     }
     return data
   }
-  function tokens(clientId) {
+  function tokens({clientId,profile}) {
+    if (store.family && !validProfile(profile)) throw new InvalidGrantError('Perfil no autorizado')
     const access_token = secret()
     const refresh_token = secret()
     const expires_in = 3600
-    store.put('access',access_token,expires_in,{ clientId, expiresAt:now()+expires_in })
-    store.put('refresh',refresh_token,30*86400,{ clientId })
+    store.put('access',access_token,expires_in,{ clientId,profile,expiresAt:now()+expires_in })
+    store.put('refresh',refresh_token,30*86400,{ clientId,profile })
     return { access_token,token_type:'Bearer',expires_in,refresh_token,scope:scopes.join(' ') }
   }
   const provider = {
@@ -136,7 +163,7 @@ export function secure(app,store,origin,demo) {
       const platform = destination(params.redirectUri)
       store.put('ticket',ticket,600,{ platform,clientId:client.client_id,params,browser:sha(browser) })
       res.cookie('__Host-wa',browser,{ secure:true,httpOnly:true,sameSite:'lax',path:'/',maxAge:600000 })
-      formHeaders(res).send(consent(platform,ticket,demo))
+      formHeaders(res).send(consent(platform,ticket,demo,store.family))
     },
     async challengeForAuthorizationCode(client,code) {
       return grant('code',client,code).challenge
@@ -144,18 +171,20 @@ export function secure(app,store,origin,demo) {
     async exchangeAuthorizationCode(client,code,_verifier,redirectUri,target) {
       // El SDK ya verificó PKCE S256.
       validate(target)
-      const data = grant('code',client,code,true)
-      if (redirectUri && redirectUri !== data.redirect) throw new InvalidGrantError('Retorno incorrecto')
-      return tokens(data.clientId)
+      return store.transaction(()=>{
+        const data = grant('code',client,code,true)
+        if (redirectUri && redirectUri !== data.redirect) throw new InvalidGrantError('Retorno incorrecto')
+        return tokens(data)
+      })
     },
     async exchangeRefreshToken(client,token,requested,target) {
       validate(target,requested)
-      return tokens(grant('refresh',client,token,true).clientId)
+      return store.transaction(()=>tokens(grant('refresh',client,token,true)))
     },
     async verifyAccessToken(token) {
       const info = store.read('access',token)
-      if (!info) throw new InvalidTokenError('Acceso no autorizado')
-      return { ...info,token,scopes,resource }
+      if (!info || (store.family && !validProfile(info.profile))) throw new InvalidTokenError('Acceso no autorizado')
+      return { ...info,token,scopes,resource,extra:{profile:info.profile} }
     },
     async revokeToken(client,{ token }) {
       for (const kind of ['refresh','access']) {
@@ -164,7 +193,7 @@ export function secure(app,store,origin,demo) {
     }
   }
   app.post('/approve',express.urlencoded({ extended:false, limit:'2kb',inflate:false }),(req,res)=>{
-    const { ticket,pass } = req.body ?? {}
+    const { ticket,pass,profile } = req.body ?? {}
     const reject = message => res.status(403).type('text').send(message)
     if (req.headers.origin !== origin) {
       return reject('No se pudo verificar el origen. Abre de nuevo el conector en el navegador habitual, sin cambiar de dominio.')
@@ -175,17 +204,23 @@ export function secure(app,store,origin,demo) {
     if (!browser || sha(browser)!==pending.browser) {
       return reject('Falta la cookie de sesión. Permite cookies y reinicia la conexión en el mismo navegador.')
     }
-    const expected = store.read('pass',pending.platform)
-    if (!expected || typeof pass !== 'string' || sha(pass.trim().toLowerCase())!==expected) {
-      const error = !expected ? 'Genera un código nuevo para esta aplicación. El anterior puede haber caducado o haberse usado.' :
-        'El código no coincide. Pega el último generado para esta aplicación y este dominio.'
-      return formHeaders(res.status(403)).send(consent(pending.platform,ticket,demo,error))
-    }
-    store.read('ticket',ticket,true)
-    store.read('pass',pending.platform,true)
+    const key = typeof pass==='string' && pending.platform+':'+pass.trim().toLowerCase()
     const { params,clientId } = pending
-    const code = secret()
-    store.put('code',code,90,{ clientId,challenge:params.codeChallenge,redirect:params.redirectUri })
+    const code = store.transaction(()=>{
+      const binding = key && store.read('pass',key)
+      // Confirma lo indicado por el titular. Solo el código determina el permiso.
+      if (!binding || (store.family && binding.profile !== profile)) return
+      if (!store.read('ticket',ticket,true)) return
+      store.read('pass',key,true)
+      const value = secret()
+      store.put('code',value,90,{ clientId,profile:binding.profile,challenge:params.codeChallenge,redirect:params.redirectUri })
+      return value
+    })
+    if (!code) {
+      return formHeaders(res.status(403)).send(consent(pending.platform,ticket,demo,store.family,
+        (store.family?'Perfil o código incorrecto, caducado o utilizado. ':'Código incorrecto, caducado o utilizado. ') +
+        'Pega el último generado para esta aplicación y este dominio.'))
+    }
     const redirect = new URL(params.redirectUri)
     redirect.searchParams.set('code',code)
     if (params.state !== undefined) redirect.searchParams.set('state',params.state)

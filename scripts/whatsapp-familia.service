@@ -1,0 +1,17 @@
+[Unit]
+Description=WhatsApp familiar en contenedores
+After=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=true
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+WorkingDirectory=%h/whatsapp-drive
+ExecStart=%h/whatsapp-drive/familia iniciar
+ExecStop=%h/whatsapp-drive/familia parar
+TimeoutStartSec=180
+TimeoutStopSec=300
+UMask=0077
+
+[Install]
+WantedBy=default.target

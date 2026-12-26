@@ -37,7 +37,11 @@ async function main() {
   if (!command || command === 'help') return console.log(help)
   if (command === 'demo') return demo()
   if (command === 'init') {
-    if (!existsSync(configFile)) copyFileSync('config.example.json', configFile)
+    if (!existsSync(configFile)) {
+      if (process.env.WA_PROFILE) {
+        atomicWrite(configFile,JSON.stringify({timeZone:'Europe/Dublin',driveEnabled:false,syncMinutes:10,chats:{}},null,2)+'\n')
+      } else copyFileSync('config.example.json', configFile)
+    }
     chmodSync(configFile, 0o600)
     if (!existsSync('private/archive.sqlite')) openArchive('private/archive.sqlite').close()
     console.log('Configuración en', configFile)
@@ -54,7 +58,29 @@ async function main() {
       const previous = db.get('source:'+name)
       check(!previous || previous === source, 'Usa otro alias para cambiar de chat o de origen.')
     }
-    if (command === 'show') {
+    if (command === 'preflight') {
+      check(process.env.WA_PROFILE && db.get('whatsapp-owner'),'Completa la vinculación del teléfono primero.')
+      check(Object.values(config.chats).some(c=>c.jid),'Agrega un chat antes de iniciar la captura.')
+    } else if (command === 'select-chat') {
+      check(/^[a-z0-9][a-z0-9_-]{0,47}$/.test(alias ?? ''),'Alias inválido.')
+      const current = config.chats[alias]
+      if (path === 'add') {
+        const jid = readFileSync(0,'utf8').trim()
+        const previous = db.get('source:'+alias)
+        check(!Object.hasOwn(config.chats,alias) && (!previous || previous===jid),'Ese alias ya tiene un origen. Elige otro.')
+        config.chats[alias] = {jid,drive:false,mcp:false}
+      } else {
+        check(Object.hasOwn(config.chats,alias),'Alias no encontrado.')
+        if (path==='remove') delete config.chats[alias]
+        else {
+          check(['on','off'].includes(path),'Opción incorrecta.')
+          current.mcp = path==='on'
+        }
+      }
+      atomicWrite(configFile,JSON.stringify(validate(config),null,2)+'\n')
+      console.log(path==='remove'?'Se ha retirado el chat. Se conserva el archivo previo.':
+        'Chat '+alias+' · MCP '+(config.chats[alias].mcp?'permitido':'desactivado'))
+    } else if (command === 'show') {
       check(Object.hasOwn(config.chats, alias) && /^\d{4}-\d{2}-\d{2}$/.test(path),
         'Uso: ./wa show ALIAS AAAA-MM-DD')
       process.stdout.write(db.render(alias, path))

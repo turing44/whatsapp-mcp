@@ -8,7 +8,7 @@ import { createRequire } from 'node:module'
 import { randomBytes } from 'node:crypto'
 import { application } from '../src/mcp/http.js'
 import { openAuth } from '../src/mcp/auth.js'
-import { openSource } from '../src/mcp/tools.js'
+import { openSource,familySource } from '../src/mcp/tools.js'
 
 const { chromium } = createRequire(import.meta.url)('playwright-core')
 const pem = execFileSync('openssl',['req','-new','-newkey','rsa:2048','-x509','-nodes',
@@ -17,8 +17,9 @@ const server = createServer({cert:pem,key:pem})
 server.listen(0,'127.0.0.1')
 await once(server,'listening')
 const origin = 'https://127.0.0.1:'+server.address().port
-const auth = openAuth(':memory:',origin,true)
-const source = openSource(true)
+const family = process.argv.includes('--family')
+const auth = openAuth(':memory:',origin,!family,family)
+const source = family ? familySource('/no-archives') : openSource(true)
 const app = application(source,auth,origin)
 // Intercepta el retorno en el propio servidor, antes de enviar nada al proveedor.
 let callback
@@ -47,8 +48,10 @@ try {
       response_type:'code',code_challenge:randomBytes(32).toString('base64url'),
       code_challenge_method:'S256',scope:'whatsapp.read offline_access',state:'ejemplo'})
     await page.goto(origin+'/authorize?'+params)
-    const pass = auth.issue(platform)
+    if (family) await page.getByText('./familia codigo PERFIL '+platform).waitFor()
+    const pass = auth.issue(platform,family?'prueba':null)
     for (const value of ['incorrecto',pass]) {
+      if (family) await page.locator('[name=profile]').fill('prueba')
       await page.locator('[name=pass]').fill(value)
       const [response] = await Promise.all([
         page.waitForResponse(r=>r.url()===origin+'/approve',{timeout:5000}),
@@ -68,5 +71,5 @@ try {
   await browser?.close()
   server.close()
   auth.close()
-  source.db.close()
+  source.db?.close()
 }

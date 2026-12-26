@@ -1,0 +1,10 @@
+FROM docker.io/library/node:24-alpine
+RUN apk add --no-cache age tar
+WORKDIR /project
+COPY .gitignore .dockerignore Dockerfile Dockerfile.migration compose.yaml compose.family.yaml wa familia README.md FAMILIA.md package.json package-lock.json config.example.json ./
+COPY scripts ./scripts
+COPY src ./src
+COPY test ./test
+RUN chmod -R a+rX /project
+USER node
+ENTRYPOINT ["/bin/sh", "/project/scripts/migration.sh"]

@@ -1,4 +1,10 @@
-# WhatsApp personal por MCP
+# WhatsApp por MCP
+
+**Para varias cuentas o un dominio fijo, sigue [la guía familiar](FAMILIA.md).** Todos añaden la misma URL. Cada titular vincula su teléfono y accede con un permiso individual. Los servicios y las copias se ejecutan en contenedores con `./familia`.
+
+## Modo personal y demo
+
+El resto de esta página describe `./wa`, que tiene su propio directorio de datos y su propio procedimiento de copia.
 
 Archivo personal para consultar conversaciones seleccionadas desde ChatGPT, Claude o Codex mediante un MCP de solo lectura. Google Drive es opcional. Funciona en Linux con Node.js 24 LTS, npm, Bash, flock, tar y GnuPG. La primera instalación se ha probado en Rocky Linux x86-64. El programa no llama a la API de OpenAI ni genera resúmenes por sí mismo.
 
@@ -115,7 +121,7 @@ docker compose --profile capture up -d
 ```bash
 # Alternativa probada con Podman sin privilegios en esta VM
 export WA_UID=0 WA_GID=0 WA_NETWORK=pasta
-podman build -t localhost/whatsapp-archivo:0.2.1 .
+podman build -t localhost/whatsapp-archivo:0.3.0 .
 podman-compose up -d --no-build mcp
 # Para incluir la captura una vez configurada
 podman-compose --profile capture up -d --no-build

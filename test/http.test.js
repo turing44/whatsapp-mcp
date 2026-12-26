@@ -4,7 +4,12 @@ import { once } from 'node:events'
 import { randomBytes,createHash } from 'node:crypto'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
-import { openSource } from '../src/mcp/tools.js'
+import { mkdtempSync,mkdirSync,rmSync,writeFileSync,symlinkSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { createServer } from 'node:http'
+import { openArchive } from '../src/archive.js'
+import { bindPhone } from '../src/whatsapp.js'
+import { openSource,familySource } from '../src/mcp/tools.js'
 import { openAuth } from '../src/mcp/auth.js'
 import { application } from '../src/mcp/http.js'
 
@@ -15,12 +20,16 @@ const redirects = {
   claude:'https://claude.ai/api/mcp/auth_callback'
 }
 
-async function start(t) {
-  const store=openAuth(':memory:',origin,true)
-  const source=openSource(true)
-  const server=application(source,store,origin).listen(0,'127.0.0.1')
+async function start(t,root) {
+  const store=openAuth(':memory:',origin,!root,!!root)
+  const source=root ? familySource(root) : openSource(true)
+  const app=application(source,store,origin)
+  const server=createServer((req,res)=>{
+    if (root && !req.headers['x-test-local']) req.headers.host=new URL(origin).host
+    app(req,res)
+  }).listen(0,'127.0.0.1')
   await once(server,'listening')
-  t.after(()=>{server.close();server.closeAllConnections();source.db.close();store.close()})
+  t.after(()=>{server.close();server.closeAllConnections();source.db?.close();store.close()})
   const base='http://127.0.0.1:'+server.address().port
   const get=(path,options={})=>fetch(base+path,{...options,redirect:'manual'})
   const register=async (redirect,method='none')=>get('/register',{
@@ -135,3 +144,84 @@ for (const [platform,redirect_uri] of Object.entries(redirects)) {
     assert.equal((await exchange({...refresh,refresh_token:next.refresh_token})).status,400)
   })
 }
+
+test('Un archivo vinculado rechaza otro número incluso tras reconectar',()=>{
+  const db=openArchive()
+  try {
+    bindPhone(db,'1234:2@s.whatsapp.net')
+    bindPhone(db,'1234:5@s.whatsapp.net')
+    assert.throws(()=>bindPhone(db,'4321:2@s.whatsapp.net'),/otra cuenta/)
+    assert.throws(()=>bindPhone(db,undefined))
+    bindPhone(db,'1234@s.whatsapp.net')
+  } finally { db.close() }
+})
+
+test('Un MCP, un cliente OAuth y dos archivos distintos con el mismo alias',async t=>{
+  const root=mkdtempSync(tmpdir()+'/familia-')
+  t.after(()=>rmSync(root,{recursive:true,force:true}))
+  const config=(name,mcp)=>writeFileSync(root+'/'+name+'/config.json',JSON.stringify({
+    chats:{casa:{mcp,drive:false},oculto:{mcp:false,drive:false}},
+    driveEnabled:false,timeZone:'Europe/Dublin',syncMinutes:10
+  }))
+  const dates={from:'2026-12-26',to:'2026-12-26'}
+  for (const name of ['ana','bea']) {
+    mkdirSync(root+'/'+name)
+    config(name,true)
+    const db=openArchive(root+'/'+name+'/archive.sqlite')
+    for (const chat of ['casa','oculto']) {
+      db.add(chat,[{id:'uno',day:dates.from,time:'10:00:00',sender:null,body:chat+' de '+name}])
+    }
+    db.close()
+  }
+  symlinkSync(root+'/ana',root+'/copia')
+  for (const path of ['copia','../ana','',undefined]) assert.throws(()=>familySource(root).open(path))
+  const {store,get,register,base}=await start(t,root)
+  assert.equal((await get('/',{headers:{'x-test-local':'1'}})).status,421)
+  assert.throws(()=>store.issue('chatgpt'))
+  assert.throws(()=>store.revoke())
+  const redirect_uri=redirects.chatgpt
+  const {client_id}=await (await register(redirect_uri)).json()
+  const exchange=body=>get('/token',{method:'POST',body:new URLSearchParams({client_id,resource,...body})})
+  async function connect(pass,name) {
+    const code_verifier=randomBytes(32).toString('base64url')
+    const code_challenge=createHash('sha256').update(code_verifier).digest('base64url')
+    const params=new URLSearchParams({client_id,redirect_uri,resource,response_type:'code',
+      code_challenge,code_challenge_method:'S256',scope:'whatsapp.read offline_access'})
+    const auth=await get('/authorize?'+params)
+    const ticket=(await auth.text()).match(/name="ticket" value="([^"]+)"/)[1]
+    const cookie=auth.headers.get('set-cookie').split(';')[0]
+    const confirm=profile=>get('/approve',{method:'POST',headers:{origin,cookie},
+      body:new URLSearchParams({ticket,pass,profile})})
+    assert.equal((await confirm(name==='ana'?'bea':'ana')).status,403)
+    const ok=await confirm(name)
+    assert.equal(ok.status,303)
+    const code=new URL(ok.headers.get('location')).searchParams.get('code')
+    const result=await exchange({grant_type:'authorization_code',code,code_verifier,redirect_uri})
+    assert.equal(result.status,200)
+    return result.json()
+  }
+  const [ana,bea]=await Promise.all(['ana','bea'].map(name=>connect(store.issue('chatgpt',name),name)))
+  async function query(token) {
+    const c=new Client({name:'familia',version:'1'})
+    try {
+      await c.connect(new StreamableHTTPClientTransport(new URL(base+'/mcp?profile=bea'),{
+        requestInit:{headers:{Authorization:'Bearer '+token,'X-Profile':'bea'}}
+      }))
+      const reply=await c.callTool({name:'search_messages',arguments:{...dates,query:'de',profile:'bea'}})
+      return JSON.parse(reply.content[0].text).results.map(row=>row.text)
+    } finally { await c.close() }
+  }
+  assert.deepEqual(await Promise.all([query(ana.access_token),query(bea.access_token)]),[['casa de ana'],['casa de bea']])
+  const refresh=({refresh_token})=>exchange({grant_type:'refresh_token',refresh_token})
+  const next=await (await refresh(ana)).json()
+  assert.deepEqual(await query(next.access_token),['casa de ana'])
+  config('ana',false)
+  assert.deepEqual(await query(next.access_token),[])
+  store.revoke('ana')
+  assert.equal((await refresh(next)).status,400)
+  for (const {access_token} of [ana,next]) {
+    assert.equal((await get('/mcp',{headers:{authorization:'Bearer '+access_token}})).status,401)
+  }
+  assert.deepEqual(await query(bea.access_token),['casa de bea'])
+  assert.equal((await refresh(bea)).status,200)
+})

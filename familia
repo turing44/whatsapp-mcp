@@ -1,0 +1,304 @@
+#!/usr/bin/env bash
+# El host solo coordina contenedores y mantiene sus directorios de datos.
+set -euo pipefail
+umask 077
+here=$PWD
+cd -- "$(dirname -- "$0")"
+base=$PWD
+state="$base/family-data"
+image=localhost/whatsapp-archivo:0.3.0
+migration=localhost/wa-migration:0.3.0
+tunnel=docker.io/cloudflare/cloudflared:2026.12.2
+command_name=${1:-ayuda}
+profile=${2:-}
+export WA_STACK=${WA_STACK:-wa-familia}
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+[[ $WA_STACK =~ ^[a-z][a-z0-9-]{0,40}$ ]] || fail 'Nombre de instalación inválido.'
+if [[ $command_name == ayuda ]]; then
+  cat <<'HELP'
+./familia preparar                        Construir las imágenes y descargar cloudflared
+./familia configurar DOMINIO              Fijar el dominio común del MCP
+./familia crear PERFIL                    Crear un perfil vacío
+./familia vincular PERFIL                 Vincular por QR y consultar identificadores
+./familia revincular PERFIL               Sustituir una sesión invalidada con otro QR
+./familia agregar PERFIL ALIAS            Registrar un chat para captura local
+./familia permitir PERFIL ALIAS           Dar acceso MCP al chat
+./familia ocultar PERFIL ALIAS            Desactivar su acceso MCP
+./familia retirar PERFIL ALIAS            Detener su captura y ocultar su archivo
+./familia recibir PERFIL                  Activar el receptor de ese perfil
+./familia pausar PERFIL                   Desactivar su receptor
+./familia token                           Introducir el token del túnel en privado
+./familia iniciar                         Arrancar MCP y servicios habilitados
+./familia codigo PERFIL chatgpt|claude    Crear un código de un solo uso
+./familia revocar PERFIL                  Revocar solo ese perfil
+./familia estado                          Comprobar perfiles y servicios
+./familia parar                           Parar el conjunto sin borrar datos
+./familia copia                           Crear copia cifrada tras parar
+./familia restaurar COPIA DESTINO_NUEVO   Restaurar en otra carpeta
+HELP
+  exit
+fi
+if [[ -z ${WA_ENGINE:-} ]]; then
+  if command -v podman >/dev/null; then WA_ENGINE=podman; else WA_ENGINE=docker; fi
+fi
+case "$WA_ENGINE" in
+  podman)
+    export WA_UID=0 WA_GID=0 WA_NETWORK=pasta
+    compose=(podman-compose --in-pod false)
+    ;;
+  docker)
+    export WA_UID="$(id -u)" WA_GID="$(id -g)" WA_NETWORK=bridge
+    if [[ $(docker info --format '{{json .SecurityOptions}}') == *rootless* ]]; then
+      export WA_UID=0 WA_GID=0
+    fi
+    compose=(docker compose)
+    ;;
+  *) fail 'WA_ENGINE debe ser podman o docker.' ;;
+esac
+[[ $EUID -ne 0 ]] || fail 'Usa una sesión de tu usuario Linux normal, sin sudo.'
+engine() { "$WA_ENGINE" "$@" 7>&-; }
+stack() { "${compose[@]}" -p "$WA_STACK" -f compose.family.yaml "$@" 7>&-; }
+mkdir -p "$state"/{archives,sessions,oauth,tunnel}
+exec 7>"$state/.manage-lock"
+case "$command_name" in
+  estado|codigo|revocar|vincular) flock -sn 7 ;;
+  *) flock -n 7 ;;
+esac || fail 'Hay otra operación en curso. Termínala y vuelve a intentarlo.'
+common=(--read-only --cap-drop=ALL --security-opt=no-new-privileges --tmpfs /tmp:size=32m,mode=1777
+        --user "$WA_UID:$WA_GID" --log-driver=none)
+offline=(run --rm --network=none "${common[@]}")
+private_terminal() { [[ -t 0 && -t 1 ]] || fail 'Usa una terminal privada interactiva.'; }
+running() { [[ $(engine inspect -f '{{.State.Running}}' "$1" 2>/dev/null || true) == true ]]; }
+# Un proyecto restaurado puede coincidir en nombre con la instalación original.
+# No controlar contenedores ajenos, incluso si están parados.
+check_owner() {
+  local name=$1 key=$2 owner
+  if engine container inspect "$name" >/dev/null 2>&1; then
+    owner=$(engine inspect -f "{{index .Config.Labels \"$key\"}}" "$name")
+    [[ $owner == "$base" ]] || fail "El contenedor $name pertenece a otra instalación. Usa otro WA_STACK."
+  fi
+}
+check_stack() {
+  for role in mcp tunnel; do
+    check_owner "$WA_STACK-$role" com.docker.compose.project.working_dir
+  done
+}
+valid_profile() {
+  [[ $1 =~ ^[a-z][a-z0-9-]{0,23}$ ]] || fail 'Perfil inválido. Usa letras minúsculas, números o guiones.'
+}
+profile_paths() {
+  valid_profile "$1"
+  profile=$1
+  archive="$state/archives/$profile"
+  session="$state/sessions/$profile"
+  capture="$WA_STACK-capture-$profile"
+  check_owner "$capture" wa.family.directory
+  mounts=(-e "WA_PROFILE=$profile" -v "$archive:/app/private:rw,z" -v "$session:/session:rw,z")
+}
+existing_profile() {
+  profile_paths "$1"
+  [[ -f $archive/config.json && -f $archive/archive.sqlite && -d $session ]] || fail 'Perfil inexistente o incompleto.'
+}
+start_capture() {
+  [[ -f $session/session.sqlite ]] || fail "Vincula primero el perfil $profile."
+  if running "$capture"; then return; fi
+  engine "${offline[@]}" "${mounts[@]}" "$image" preflight
+  if engine container inspect "$capture" >/dev/null 2>&1; then
+    engine rm "$capture" >/dev/null
+  fi
+  engine run --detach --name "$capture" --label "wa.family.directory=$base" --restart on-failure:3 --stop-timeout 60 \
+    --network="$WA_NETWORK" "${common[@]}" "${mounts[@]}" "$image" listen >/dev/null
+}
+stop_capture() {
+  if running "$capture"; then engine stop "$capture" >/dev/null; fi
+}
+offline_admin() {
+  engine "${offline[@]}" -e WA_FAMILY=1 -v "$state/oauth:/app/private/mcp:rw,z" "$image" "$@"
+}
+case "$command_name" in
+  preparar)
+    engine build -t "$image" .
+    engine build -f Dockerfile.migration -t "$migration" .
+    engine image inspect "$tunnel" >/dev/null 2>&1 || engine pull "$tunnel"
+    ;;
+  configurar)
+    [[ $profile =~ ^[a-z0-9][a-z0-9.-]*\.[a-z]{2,}$ && $profile != *.trycloudflare.com ]] || fail 'Indica el dominio fijo sin https:// ni /mcp.'
+    if [[ -s $state/oauth/origin && $(cat "$state/oauth/origin") != "https://$profile" ]]; then
+      fail 'Existe otro dominio configurado. Revoca sus accesos antes de cambiarlo.'
+    fi
+    offline_admin setup "https://$profile"
+    printf 'Conector común https://%s/mcp\nServicio del túnel http://127.0.0.1:8787\n' "$profile"
+    ;;
+  crear)
+    profile_paths "$profile"
+    [[ ! -e $archive && ! -e $session ]] || fail 'Ese perfil ya existe.'
+    engine image inspect "$image" >/dev/null 2>&1 || fail 'Ejecuta ./familia preparar antes de crear perfiles.'
+    pending=$(mktemp -d "$state/.creating.XXXXXXXX")
+    engine "${offline[@]}" -e "WA_PROFILE=$profile" -v "$pending:/app/private:rw,z" "$image" init
+    mkdir "$session"
+    mv -T "$pending" "$archive"
+    echo "Perfil $profile creado sin chats autorizados."
+    ;;
+  revincular)
+    private_terminal
+    existing_profile "$profile"
+    if running "$capture" || [[ -f $session/enabled ]]; then fail "Pausa antes con ./familia pausar $profile."; fi
+    stage=$(mktemp -d "$state/.relink-$profile.XXXXXXXX")
+    mkdir "$stage/new"
+    echo "Vuelve a vincular el mismo número del perfil $profile. La sesión antigua se conservará en privado."
+    engine run --rm -it --network="$WA_NETWORK" "${common[@]}" -e "WA_PROFILE=$profile" -e WA_RELINK=1 \
+      -v "$archive:/app/private:rw,z" -v "$stage/new:/session:rw,z" "$image" discover
+    [[ -s $stage/new/confirmed && -s $stage/new/session.sqlite ]] || fail 'No se confirmó la vinculación. Se conserva la sesión anterior.'
+    mv -T "$session" "$stage/previous"
+    if ! mv -T "$stage/new" "$session"; then
+      mv -T "$stage/previous" "$session"
+      fail 'Error al instalar la sesión nueva. Se conserva la anterior.'
+    fi
+    echo "Sesión nueva instalada. Ejecuta ./familia recibir $profile."
+    ;;
+  vincular)
+    private_terminal
+    existing_profile "$profile"
+    if running "$capture"; then fail 'Pausa la captura de este perfil antes de vincular.'; fi
+    printf 'Perfil %s. Solo el titular debe vincular su cuenta. Ctrl+C para terminar.\n' "$profile"
+    engine run --rm -it --network="$WA_NETWORK" "${common[@]}" "${mounts[@]}" "$image" discover
+    ;;
+  agregar|permitir|ocultar|retirar)
+    existing_profile "$profile"
+    alias_name=${3:-}
+    [[ $alias_name =~ ^[a-z0-9][a-z0-9_-]{0,47}$ ]] || fail 'Falta un alias válido.'
+    if running "$capture"; then fail "Pausa antes con ./familia pausar $profile y reactiva la captura al terminar."; fi
+    jid=''
+    case "$command_name" in
+      agregar) action=add; read -r -p 'Identificador del chat mostrado durante la vinculación: ' jid ;;
+      permitir) action=on ;;
+      ocultar) action=off ;;
+      retirar) action=remove ;;
+    esac
+    printf '%s\n' "$jid" | engine "${offline[@]}" -i "${mounts[@]}" "$image" select-chat "$alias_name" "$action"
+    ;;
+  recibir)
+    existing_profile "$profile"
+    start_capture
+    touch "$session/enabled"
+    echo "Receptor de $profile iniciado. Comprueba ./familia estado."
+    ;;
+  pausar)
+    profile_paths "$profile"
+    stop_capture
+    if [[ -f $session/enabled ]]; then mv -f "$session/enabled" "$session/paused"; fi
+    ;;
+  token)
+    private_terminal
+    if running "$WA_STACK-tunnel"; then fail 'Ejecuta ./familia parar antes de cambiar el token.'; fi
+    IFS= read -rs -p 'Pega solo el token del túnel de Cloudflare y pulsa Intro: ' token
+    echo
+    [[ $token =~ ^[A-Za-z0-9_+/=-]{50,}$ ]] || fail 'El token no tiene el formato esperado.'
+    printf '%s' "$token" > "$state/tunnel/token.tmp"
+    unset token
+    mv -f "$state/tunnel/token.tmp" "$state/tunnel/token"
+    echo 'Token guardado. Ejecuta ./familia iniciar para activar el túnel.'
+    ;;
+  iniciar)
+    [[ -s $state/oauth/origin ]] || fail 'Falta ./familia configurar DOMINIO.'
+    check_stack
+    if [[ -s $state/tunnel/token ]]; then
+      stack --profile public up -d --no-build
+    else
+      stack up -d --no-build mcp
+      echo 'Sin túnel configurado. El MCP está disponible solo en su contenedor.'
+    fi
+    engine exec "$WA_STACK-mcp" node -e '
+      (async()=>{
+        for(let i=0;i<40;i++) {
+          try {
+            const r=await fetch("http://127.0.0.1:8787/healthz",{signal:AbortSignal.timeout(1000)})
+            if(r.ok && (await r.json()).ok) return
+          } catch {}
+          await new Promise(resolve=>setTimeout(resolve,250))
+        }
+        process.exit(1)
+      })()' || fail 'El MCP no responde. Revisa el estado y los registros del contenedor.'
+    for folder in "$state"/sessions/*; do
+      [[ -f $folder/enabled ]] || continue
+      # Un fallo de una cuenta no debe bloquear a las demás.
+      set +e
+      ( set -e; existing_profile "${folder##*/}"; start_capture )
+      rc=$?
+      set -e
+      if ((rc)); then printf 'Aviso: no se pudo iniciar el receptor %s. Revisa ./familia estado.\n' "${folder##*/}" >&2; fi
+    done
+    ;;
+  codigo)
+    private_terminal
+    existing_profile "$profile"
+    [[ ${3:-} == chatgpt || ${3:-} == claude ]] || fail 'Elige chatgpt o claude.'
+    check_stack
+    engine exec -it "$WA_STACK-mcp" ./wa code "$3" "$profile"
+    ;;
+  revocar)
+    valid_profile "$profile"
+    offline_admin revoke "$profile"
+    ;;
+  estado)
+    check_stack
+    if [[ -f $state/oauth/origin ]]; then printf 'URL configurada %s/mcp\n' "$(cat "$state/oauth/origin")"; fi
+    for role in mcp tunnel; do
+      status=detenido
+      if running "$WA_STACK-$role"; then status='en ejecución'; fi
+      printf '%s · %s\n' "$role" "$status"
+    done
+    for folder in "$state"/archives/*; do
+      [[ -d $folder ]] || continue
+      profile_paths "${folder##*/}"
+      status='captura detenida'
+      if running "$capture"; then
+        status='receptor en conexión'
+        if engine exec "$capture" test -e /tmp/connected >/dev/null 2>&1; then status='WhatsApp conectado'; fi
+      elif [[ -e $session/enabled ]]; then
+        status='receptor habilitado pero detenido'
+      fi
+      printf '%s · %s\n' "$profile" "$status"
+    done
+    ;;
+  parar)
+    check_stack
+    for folder in "$state"/archives/*; do
+      [[ -d $folder ]] || continue
+      profile_paths "${folder##*/}"
+      stop_capture
+    done
+    if engine container inspect "$WA_STACK-tunnel" >/dev/null 2>&1; then
+      stack --profile public down
+    elif engine container inspect "$WA_STACK-mcp" >/dev/null 2>&1; then
+      stack down
+    fi
+    ;;
+  copia)
+    private_terminal
+    check_stack
+    if running "$WA_STACK-mcp" || running "$WA_STACK-tunnel"; then fail 'Ejecuta ./familia parar antes de copiar.'; fi
+    for folder in "$state"/archives/*; do
+      [[ -d $folder ]] || continue
+      profile_paths "${folder##*/}"
+      if running "$capture"; then fail 'Ejecuta ./familia parar antes de copiar.'; fi
+    done
+    mkdir -p backups
+    dest=$(mktemp -d "$base/backups/familia-$(date -u +%Y%m%d)-XXXXXXXX")
+    engine "${offline[@]}" -it -v "$state:/state/family-data:ro,z" -v "$dest:/output:rw,z" "$migration" backup
+    echo "Copia cifrada en $dest/copia.age"
+    ;;
+  restaurar)
+    private_terminal
+    [[ $# = 3 ]] || fail 'Uso: ./familia restaurar COPIA DESTINO_NUEVO'
+    cd "$here"
+    input=$(realpath "$2")
+    [[ -f $input && ! -e $3 && ! -L $3 ]] || fail 'Comprueba la copia y elige una carpeta nueva.'
+    result=$(mktemp -d -- "$3.partial.XXXXXXXX")
+    engine "${offline[@]}" -it -v "$input:/input/copia.age:ro,z" -v "$(realpath "$result"):/result:rw,z" "$migration" restore
+    mv -T --no-clobber -- "$result" "$3"
+    [[ ! -e $result ]] || fail 'El destino ya existe.'
+    echo 'Restauración completada. Comprueba los perfiles y mantén apagada la VM anterior.'
+    ;;
+  *) fail 'Ejecuta ./familia ayuda.' ;;
+esac

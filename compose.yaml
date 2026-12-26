@@ -1,5 +1,5 @@
 x-base: &base
-  image: localhost/whatsapp-archivo:0.2.1
+  image: localhost/whatsapp-archivo:0.3.0
   build: .
   user: "${WA_UID:-1000}:${WA_GID:-1000}"
   read_only: true

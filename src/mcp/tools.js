@@ -1,5 +1,6 @@
 import { DatabaseSync } from 'node:sqlite'
-import { readFileSync } from 'node:fs'
+import { readFileSync, lstatSync } from 'node:fs'
+import { validProfile } from './auth.js'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { z } from 'zod'
 import { parseExport, validate, check, UserError } from '../archive.js'
@@ -79,7 +80,7 @@ function query(db, policy, args, filter = '') {
 }
 
 export function createTools(source) {
-  const server = new McpServer({ name:'whatsapp-archivo',version:'0.2.1' }, { instructions })
+  const server = new McpServer({ name:'whatsapp-archivo',version:'0.3.0' }, { instructions })
   const { db } = source
   function tool(name,description,inputSchema,run) {
     server.registerTool(name,{ description,inputSchema,annotations },async args => {
@@ -134,4 +135,17 @@ export function openSource(demo,dir) {
   source.db.function('fold',{ deterministic:true },s =>
     s.normalize('NFD').replace(/\p{M}/gu,'').toLowerCase())
   return source
+}
+
+export function familySource(root='/archives') {
+  return {
+    family:true, demo:false,
+    open(profile) {
+      check(validProfile(profile),'Perfil no disponible.')
+      const dir = root+'/'+profile
+      check(lstatSync(dir).isDirectory() && lstatSync(dir+'/config.json').isFile() &&
+        lstatSync(dir+'/archive.sqlite').isFile(),'Perfil no disponible.')
+      return openSource(false,dir)
+    }
+  }
 }

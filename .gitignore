@@ -11,3 +11,6 @@ private/
 .env*
 !config.example.json
 backups/
+
+family-data/
+*.age

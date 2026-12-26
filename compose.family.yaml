@@ -1,0 +1,31 @@
+# Un único MCP y un túnel por instalación. ./familia configura el entorno.
+x-common: &common
+  user: "${WA_UID}:${WA_GID}"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+  tmpfs: ["/tmp:size=16m,mode=1777"]
+
+services:
+  mcp:
+    <<: *common
+    image: localhost/whatsapp-archivo:0.3.0
+    container_name: "${WA_STACK}-mcp"
+    environment:
+      WA_FAMILY: "1"
+    network_mode: "${WA_NETWORK}"
+    command: ["serve"]
+    volumes:
+      - ./family-data/archives:/archives:ro,z
+      - ./family-data/oauth:/app/private/mcp:rw,z
+  tunnel:
+    <<: *common
+    image: docker.io/cloudflare/cloudflared:2026.12.2
+    container_name: "${WA_STACK}-tunnel"
+    profiles: [public]
+    depends_on: [mcp]
+    network_mode: service:mcp
+    command: ["tunnel","--no-autoupdate","run","--token-file","/run/wa/token"]
+    volumes:
+      - ./family-data/tunnel:/run/wa:ro,z

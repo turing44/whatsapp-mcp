@@ -5,19 +5,25 @@ import { createInterface } from 'node:readline'
 import { readFileSync,existsSync,unlinkSync } from 'node:fs'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { atomicWrite,check,UserError } from '../archive.js'
-import { createTools,openSource } from './tools.js'
+import { createTools,openSource,familySource } from './tools.js'
 import { application } from './http.js'
 import { openAuth } from './auth.js'
 
 const [command,...args] = process.argv.slice(2)
 const demo = command==='preview' || args.includes('--demo')
+const family = !demo && process.env.WA_FAMILY==='1'
 const file = 'private/mcp/origin'
 const state = demo ? 'private/.demo-'+process.getuid() : 'private/mcp'
 const active = state+'/.mcp-active'
 const authFile = state+'/auth.sqlite'
 
-function showCode(store,platform,origin) {
-  const code = store.issue(platform)
+function showCode(store,platform,origin,profile) {
+  if (family) {
+    const source = familySource().open(profile)
+    source.db.close()
+    console.log('Perfil autorizado:',profile)
+  }
+  const code = store.issue(platform,profile)
   console.log('Comprueba que el formulario abierto por la aplicación tiene este dominio:',new URL(origin).host)
   console.log('Código de un solo uso para '+platform+' (10 minutos):',code)
 }
@@ -59,7 +65,7 @@ function quickTunnel(port) {
 
 async function serve() {
   const preview = command==='preview'
-  const source = openSource(demo)
+  const source = family ? familySource() : openSource(demo)
   const port = preview ? 0 : Number(process.env.WA_PORT ?? 8787)
   let app,store,tunnel,terminal,started=false
   const http = createServer({requestTimeout:30000,headersTimeout:12000},(req,res)=>{
@@ -85,7 +91,7 @@ async function serve() {
       if (!address) return
       origin = https(address)
     }
-    store = openAuth(authFile,origin,demo)
+    store = openAuth(authFile,origin,demo,family)
     app = application(source,store,origin)
     atomicWrite(active,origin)
     started=true
@@ -103,7 +109,8 @@ async function serve() {
       })
     }
     console.error('También puedes usar otra terminal con el mismo usuario:')
-    for (const platform of ['chatgpt','claude']) console.error('./wa code '+platform+(demo?' --demo':''))
+    const cmd = family ? './familia codigo PERFIL ' : './wa code '
+    for (const platform of ['chatgpt','claude']) console.error(cmd+platform+(demo?' --demo':''))
     await stopped
   } finally {
     terminal?.close()
@@ -113,7 +120,7 @@ async function serve() {
     if (started && existsSync(active)) unlinkSync(active)
     if (demo) store?.revoke()
     store?.close()
-    source.db.close()
+    source.db?.close()
   }
 }
 
@@ -128,14 +135,14 @@ async function main() {
     const path = command==='revoke' && !demo && !existsSync(active) ? file : active
     check(existsSync(path),'Inicia el servidor correspondiente y usa la misma cuenta de Linux en ambas terminales.')
     const origin = https(readFileSync(path,'utf8').trim())
-    const store = openAuth(authFile,origin,demo)
+    const store = openAuth(authFile,origin,demo,family)
     try {
       if (command==='revoke') {
-        store.revoke()
+        store.revoke(family ? params[0] : null)
         console.log('Accesos revocados para',origin,demo?'(demo)':'(archivo)')
       } else {
         check(process.stdout.isTTY,'Muestra el código únicamente en una terminal privada.')
-        showCode(store,params[0],origin)
+        showCode(store,params[0],origin,family ? params[1] : null)
       }
     } finally { store.close() }
   } else {

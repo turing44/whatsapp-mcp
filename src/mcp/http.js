@@ -5,10 +5,15 @@ import { createTools } from './tools.js'
 
 export function application(source,store,origin) {
   const app = express()
+  const expectedHost = new URL(origin).host
   app.disable('x-powered-by')
   app.disable('etag')
   app.set('trust proxy','loopback')
   app.use((req,res,next)=>{
+    // Impide que una ruta mal asignada del túnel sirva otra cuenta.
+    if (source.family && req.path!=='/healthz' && req.headers.host!==expectedHost) {
+      return res.status(421).end()
+    }
     res.set({ 'Cache-Control':'no-store','X-Content-Type-Options':'nosniff',
       'X-Frame-Options':'DENY','Referrer-Policy':'no-referrer' })
     if (req.path==='/mcp' && req.headers.origin &&
@@ -20,7 +25,11 @@ export function application(source,store,origin) {
   app.get('/healthz',(_req,res)=>res.json({ok:true}))
   secure(app,store,origin,source.demo)
   app.post('/mcp',express.json({limit:'96kb',inflate:false} ), async (req,res)=>{
-    const server = createTools(source)
+    // El perfil se obtiene exclusivamente del token verificado. Nunca de los
+    // argumentos de la herramienta, la URL o cabeceras enviadas por el modelo.
+    const archive = source.family ? source.open(req.auth.extra.profile) : source
+    if (source.family) res.once('close',()=>archive.db.close())
+    const server = createTools(archive)
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator:undefined, enableJsonResponse:true
     })
