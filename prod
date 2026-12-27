@@ -1,0 +1,238 @@
+#!/usr/bin/env bash
+# Contenedores independientes. No se monta el socket del motor.
+set -euo pipefail
+umask 077
+here=$PWD
+cd -- "$(dirname -- "$0")"
+base=$(pwd -P)
+action=${1:-ayuda}
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+if [[ $action == ayuda ]]; then
+  cat <<'HELP'
+./prod preparar                         Construir las imágenes
+./prod configurar wa.example.com   Inicializar un entorno privado
+./prod iniciar                          Iniciar y aplicar las migraciones
+./prod actualizar                       Copiar, reconstruir y reiniciar los servicios
+./prod admin correo                     Crear una invitación privada de administrador
+./prod activar                          Configurar el túnel y crear mi invitación
+./prod token                            Guardar en privado el token de Cloudflare
+./prod estado                           Consultar los contenedores
+./prod parar                            Apagar sin borrar datos
+./prod copia                            Crear copia local cifrada
+./prod restaurar COPIA CLAVE            Recuperar en una instalación vacía
+HELP
+  exit
+fi
+[[ $EUID -ne 0 ]] || fail 'Usa tu usuario normal sin sudo.'
+stack=${WA_PROD_STACK:-wa-prod}
+[[ $stack =~ ^[a-z][a-z0-9-]{0,28}$ ]] || fail 'Instalación inválida.'
+engine=${WA_ENGINE:-}
+if [[ -z $engine ]]; then
+  if command -v podman >/dev/null; then engine=podman; else engine=docker; fi
+fi
+case $engine in
+  podman) user=0:0; network=pasta ;;
+  docker)
+    user="$(id -u):$(id -g)"; network=bridge
+    if [[ $(docker info --format '{{json .SecurityOptions}}') == *rootless* ]]; then user=0:0; fi ;;
+  *) fail 'Usa Podman o Docker.' ;;
+esac
+image=localhost/wa-production:0.4.0
+backup=localhost/wa-backup:0.4.0
+postgres=docker.io/library/postgres:18-bookworm
+cloud=docker.io/cloudflare/cloudflared:2026.12.2
+data="$base/production-data"
+[[ ! -L "$data" ]] || fail 'Directorio de datos inválido.'
+mkdir -p "$data"
+exec 8>"$data/.manage"
+flock -n 8 || fail 'Espera a que termine la operación en curso.'
+run() { "$engine" "$@" 8>&-; }
+private() { [[ -t 0 && -t 1 ]] || fail 'Usa una terminal privada.'; }
+exists() { run container inspect "$stack-$1" >/dev/null 2>&1; }
+running() { [[ $(run inspect -f '{{.State.Running}}' "$stack-$1" 2>/dev/null || true) == true ]]; }
+roles=(tunnel backup provider web db)
+for role in "${roles[@]}"; do
+  if exists "$role"; then
+    [[ $(run inspect -f '{{index .Config.Labels "wa.prod.directory"}}' "$stack-$role") == "$base" ]] ||
+      fail "El nombre $stack-$role pertenece a otra instalación."
+  fi
+done
+mkdir -p "$data"/{config/app,config/tunnel,sessions,ipc,pgsocket,backups,keys,checks}
+common=(--user "$user" --read-only --cap-drop=ALL --security-opt=no-new-privileges)
+dbmount=(-v "$data/pgsocket:/run/postgresql:ro,z")
+tmp=(--tmpfs /tmp:size=64m,mode=1777)
+space=${WA_BACKUP_TMP_GB:-2}
+[[ $space =~ ^[1-9][0-9]?$ ]] || fail 'WA_BACKUP_TMP_GB debe ser un número entero positivo.'
+bk=(--tmpfs "/tmp:size=${space}g,mode=1777" --network=none)
+label=(--label "wa.prod.directory=$base")
+service() {
+  local name=$1
+  shift
+  if running "$name"; then return; fi
+  if exists "$name"; then run rm "$stack-$name" >/dev/null; fi
+  run run -d --name "$stack-$name" "${label[@]}" --restart unless-stopped --stop-timeout 60 "$@" >/dev/null
+}
+stop() {
+  if running "$1"; then run stop "$stack-$1" >/dev/null; fi
+  if exists "$1"; then run rm "$stack-$1" >/dev/null; fi
+}
+secret() {
+  if [[ ! -s $1 ]]; then
+    od -An -N32 -tx1 /dev/urandom | tr -d ' \n' >"$1.new"
+    mv "$1.new" "$1"
+  fi
+}
+sql() {
+  run exec -i "$stack-db" sh -ec 'export PGPASSWORD=$(cat /run/admin-password)
+    exec psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d postgres'
+}
+database() {
+  secret "$data/config/admin-password"
+  # El subdirectorio de PGDATA pertenece al UID interno de PostgreSQL.
+  chmod 711 "$data/database"
+  service db --network=none -e POSTGRES_PASSWORD_FILE=/run/admin-password \
+    -e 'POSTGRES_INITDB_ARGS=--auth-local=scram-sha-256 --auth-host=scram-sha-256' \
+    -v "$data/config/admin-password:/run/admin-password:ro,z" \
+    -v "$data/pgsocket:/var/run/postgresql:rw,z" -v "$data/database:/var/lib/postgresql:rw,z" \
+    "$postgres" -c listen_addresses= -c max_connections=150 -c log_min_error_statement=panic
+  for i in {1..70}; do
+    if [[ $(printf 'SELECT 1;' | sql 2>/dev/null || true) == 1 ]] &&
+       run exec "$stack-db" sh -c 'test "$(cat /proc/1/comm)" = postgres'; then return; fi
+    sleep 1
+  done
+  fail 'PostgreSQL no ha arrancado.'
+}
+migrate() {
+  if [[ -z $(printf "SELECT 1 FROM pg_roles WHERE rolname='wa_app';" | sql) ]]; then
+    local pw
+    pw=$(cat "$data/config/app/password")
+    [[ $pw =~ ^[0-9a-f]{64}$ ]] || fail 'Credenciales inválidas.'
+    printf "CREATE ROLE wa_app LOGIN PASSWORD '%s';\n" "$pw" | sql
+  fi
+  printf 'CREATE TABLE IF NOT EXISTS public.wa_migrations(version text PRIMARY KEY, applied timestamptz DEFAULT now());' | sql
+  for script in db/postgres/[0-9][0-9][0-9]_*.sql; do
+    version=${script##*/}
+    [[ $version =~ ^[0-9]{3}_[a-z_]+\.sql$ ]] || fail 'Nombre de migración inválido.'
+    if [[ -z $(printf "SELECT 1 FROM public.wa_migrations WHERE version='%s';" "$version" | sql) ]]; then
+      if running web || running provider || running backup; then fail 'Para aplicar nuevas migraciones usa ./prod actualizar.'; fi
+      echo "Aplicando $version"
+      grep -qx 'COMMIT;' "$script" || fail 'Migración sin COMMIT.'
+      sed "s/^COMMIT;$/RESET ROLE; INSERT INTO public.wa_migrations VALUES ('$version'); COMMIT;/" "$script" | sql
+    fi
+  done
+}
+init_key() {
+  run run --rm "${common[@]}" "${bk[@]}" -v "$data/keys:/keys:rw,z" -v "$data/backups:/backups:rw,z" "$backup" init-key
+}
+backup_args=("${common[@]}" "${bk[@]}" "${dbmount[@]}" -v "$data/config:/config:ro,z" -v "$data/sessions:/sessions:ro,z" -v "$data/backups:/backups:rw,z" -v "$data/checks:/checks:rw,z")
+case "$action" in
+  actualizar)
+    flock -u 8
+    ./prod copia
+    ./prod preparar
+    ./prod parar
+    ./prod iniciar
+    ;;
+  preparar)
+    for dependency in "$postgres" "$cloud"; do run image inspect "$dependency" >/dev/null 2>&1 || run pull "$dependency"; done
+    run build -t "$image" -f Dockerfile.production .
+    run build -t "$backup" -f Dockerfile.backup .
+    ;;
+  configurar)
+    domain=${2:-}
+    [[ $domain =~ ^[a-z0-9][a-z0-9.-]*\.[a-z]{2,}$ && $domain != *.trycloudflare.com ]] || fail 'Usa un nombre DNS fijo.'
+    [[ ! -e $data/config/app/settings.json ]] || fail 'Ya existe una configuración.'
+    secret "$data/config/admin-password"
+    secret "$data/config/app/password"
+    secret "$data/config/app/secret"
+    printf '{"origin":"https://%s","callbacks":[]}\n' "$domain" >"$data/config/app/settings.json"
+    echo "Configurado https://$domain/mcp"
+    ;;
+  iniciar|migrar)
+    [[ -s $data/config/app/settings.json ]] || fail 'Configura el dominio primero.'
+    mkdir -p "$data/database"
+    database
+    migrate
+    if [[ $action == migrar ]]; then exit 0; fi
+    init_key
+    service provider "${common[@]}" "${tmp[@]}" --network="$network" --log-driver=none \
+      -v "$data/ipc:/ipc:rw,z" -v "$data/sessions:/sessions:rw,z" "$image" bridge
+    service web "${common[@]}" "${tmp[@]}" --network="$network" "${dbmount[@]}" \
+      -v "$data/ipc:/ipc:rw,z" -v "$data/checks:/checks:ro,z" -v "$data/config/app:/config:ro,z" "$image" serve
+    run exec "$stack-web" node -e '
+      (async()=>{for(let i=0;i<60;i++){
+        try{if((await fetch("http://127.0.0.1:8787/healthz",{signal:AbortSignal.timeout(2000)})).ok)return}catch{}
+        await new Promise(r=>setTimeout(r,500))
+      }process.exit(1)})()' || fail 'El MCP no responde.'
+    run exec "$stack-web" node --input-type=module -e '
+      import {client} from "./src/production/ipc.js"
+      for(let i=0;i<20;i++) {
+        try {await client("provider")("status","probe");process.exit(0)}catch{}
+        await new Promise(r=>setTimeout(r,500))
+      }
+      process.exit(1)' || fail 'No responde el proveedor de WhatsApp.'
+    service backup "${backup_args[@]}" "$backup" loop
+    for i in {1..30}; do
+      if [[ -s $data/checks/last ]] && (( $(date +%s) - $(cat "$data/checks/last") < 4200 )); then break; fi
+      sleep 1
+    done
+    running backup || fail 'El contenedor de copias se ha detenido.'
+    if [[ ! -s $data/checks/last ]] || (( $(date +%s) - $(cat "$data/checks/last") >= 4200 )); then
+      fail 'Sin copia reciente. Verifica los registros del contenedor de copias antes de publicar.'
+    fi
+    if [[ -s $data/config/tunnel/token ]]; then
+      service tunnel "${common[@]}" "${tmp[@]}" --network="container:$stack-web" -v "$data/config/tunnel:/run/wa:ro,z" \
+        "$cloud" tunnel --no-autoupdate run --token-file /run/wa/token
+    else
+      echo 'MCP privado disponible dentro del contenedor. Falta el token para publicar el túnel.'
+    fi
+    ;;
+  admin)
+    private
+    [[ ${2:-} == *@* ]] || fail 'Indica el correo del primer administrador.'
+    run exec -it "$stack-web" node src/production/main.js invite "$2"
+    ;;
+  token|activar)
+    private
+    if running tunnel; then fail 'Detén el despliegue antes de cambiar el token.'; fi
+    read -rs -p 'Token del túnel de Cloudflare: ' token
+    echo
+    [[ $token =~ ^[A-Za-z0-9_+/=-]{50,}$ ]] || fail 'Token inválido.'
+    printf '%s' "$token" >"$data/config/tunnel/token.new"
+    mv "$data/config/tunnel/token.new" "$data/config/tunnel/token"
+    unset token
+    if [[ $action == activar ]]; then
+      flock -u 8
+      ./prod iniciar
+      run exec -it "$stack-web" node src/production/main.js invite
+    fi
+    ;;
+  estado)
+    for role in "${roles[@]}"; do
+      if running "$role"; then echo "$role activo"; else echo "$role detenido"; fi
+    done
+    if [[ -s $data/checks/last ]]; then
+      printf 'Última copia completada hace %s minutos.\n' "$(( ( $(date +%s) - $(cat "$data/checks/last") ) / 60 ))"
+    else echo 'No hay constancia de una copia reciente.'; fi
+    if running db; then
+      printf "SELECT count(*) || ' cuentas, ' || count(*) FILTER(WHERE linked AND enabled) || ' vinculadas activas' FROM wa_control.links;" | sql
+    fi
+    ;;
+  parar) for role in "${roles[@]}"; do stop "$role"; done ;;
+  copia)
+    running db || fail 'Inicia la base de datos primero.'
+    run run --rm "${backup_args[@]}" "$backup" once
+    ;;
+  restaurar)
+    cd "$here"
+    [[ $# == 3 && -f $2 && -f $3 ]] || fail 'Indica una copia cifrada y su clave.'
+    [[ ! -e $data/database && ! -e $data/config/app/settings.json && ! -e $data/keys/recovery.agekey ]] || fail 'Restaura solo en una instalación nueva.'
+    install -m 600 "$3" "$data/keys/recovery.agekey"
+    mkdir "$data/database"
+    database
+    run run --rm "${common[@]}" "${bk[@]}" "${dbmount[@]}" -v "$data/keys:/keys:ro,z" -v "$(realpath "$2"):/input/copy.age:ro,z" \
+      -v "$data/config:/config:rw,z" -v "$data/sessions:/sessions:rw,z" "$backup" restore
+    echo 'Revisa la configuración y las cuentas antes de ejecutar ./prod iniciar.'
+    ;;
+  *) fail 'Ejecuta ./prod ayuda.' ;;
+esac

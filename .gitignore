@@ -14,3 +14,5 @@ backups/
 
 family-data/
 *.age
+production-data/
+*.bundle

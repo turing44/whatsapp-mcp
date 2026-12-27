@@ -1,0 +1,359 @@
+import { constants } from 'node:fs'
+import { chmod, lstat, mkdir, open } from 'node:fs/promises'
+import { join } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
+import {
+  DEFAULT_CONNECTION_CONFIG, DisconnectReason, WAProto, defaultReconnectPolicy,
+  makeWASocket, useSqliteAuthState
+} from 'baileys'
+import { createMetadata, deletionEvent, isRevoke, messageEvent, phoneAddress, timestamp } from './events.js'
+
+const HistoryType = WAProto.HistorySync.HistorySyncType
+const maxPending = 2000
+const maxPendingBytes = 8 * 1024 * 1024
+const retryDelays = [250, 1000, 3000]
+const fatalDisconnects = new Set([
+  DisconnectReason.forbidden, DisconnectReason.multideviceMismatch, DisconnectReason.connectionReplaced
+])
+
+async function privateSession(directory, openSession) {
+  await mkdir(directory, { recursive: true, mode: 0o700 })
+  if (!(await lstat(directory)).isDirectory()) throw new Error('Directorio de sesión inválido.')
+  await chmod(directory, 0o700)
+  const dbPath = join(directory, 'session.sqlite')
+  const file = await open(dbPath, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW, 0o600)
+  try {
+    if (!(await file.stat()).isFile()) throw new Error('Archivo de sesión inválido.')
+    await file.chmod(0o600)
+  } finally {
+    await file.close()
+  }
+  return openSession({ dbPath, driver: 'node:sqlite' })
+}
+
+function allowedHistory({ syncType, fileLength }, historyLimit) {
+  if (syncType === HistoryType.NON_BLOCKING_DATA || syncType === HistoryType.PUSH_NAME) return true
+  return historyLimit > 0 && (syncType === HistoryType.INITIAL_BOOTSTRAP || syncType === HistoryType.RECENT) &&
+    !(Number(fileLength) > 16 * 1024 * 1024)
+}
+
+function registeredIdentity(creds) {
+  // requestPairingCode temporarily sets me.id before the phone confirms.
+  return creds.account ? phoneAddress(creds.me?.id) : undefined
+}
+
+export function createBaileysProvider({
+  directory, onStatus, onEvent, verifyOwner, historyDays = 7, historyLimit = 1000
+}, {
+  makeSocket = makeWASocket, openSession = useSqliteAuthState, wait = sleep, now = Date.now
+} = {}) {
+  if (typeof directory !== 'string' || !directory || typeof onStatus !== 'function' ||
+      typeof onEvent !== 'function' || typeof verifyOwner !== 'function')
+    throw new TypeError('Configuración del proveedor de WhatsApp incompleta.')
+  if (!Number.isInteger(historyDays) || historyDays < 0 || historyDays > 30 ||
+      !Number.isInteger(historyLimit) || historyLimit < 0 || historyLimit > 2000)
+    throw new RangeError('Límite de historial inicial inválido.')
+
+  let current
+  let lifecycle = Promise.resolve()
+  const seconds = () => Math.floor(now() / 1000)
+  const limit = historyDays === 0 ? 0 : historyLimit
+
+  function serialize(operation) {
+    const next = lifecycle.then(operation)
+    lifecycle = next.catch(() => {})
+    return next
+  }
+
+  function publish(state, details = {}) {
+    onStatus({ state, ...details })
+  }
+
+  async function close(run, finalStatus) {
+    if (run !== current) return
+    run.stopping = true
+    run.qr = undefined
+    try {
+      await run.socket?.destroy()
+    } finally {
+      try {
+        await run.persisting
+        await run.delivering
+      } finally {
+        run.session.close()
+        current = undefined
+        if (finalStatus && !run.terminal) publish(finalStatus)
+      }
+    }
+  }
+
+  function terminal(run, state, reason) {
+    if (run.terminal || run.stopping) return
+    run.terminal = true
+    run.qr = undefined
+    publish(state, { reason })
+    void serialize(() => close(run)).catch(() => {})
+  }
+
+  function assertOwner(run) {
+    const confirmed = registeredIdentity(run.session.state.creds)
+    if (!confirmed) throw new Error('La vinculación de WhatsApp todavía no está verificada.')
+    if (run.identity && confirmed !== run.identity)
+      throw new Error('La sesión pertenece a otra cuenta de WhatsApp.')
+    if (!run.identity) {
+      run.identity = confirmed
+      run.ownerCheck = Promise.resolve().then(() => verifyOwner(confirmed))
+    }
+    return run.ownerCheck
+  }
+
+  function persist(run) {
+    const save = run.persisting.then(async () => {
+      if (run.terminal || !registeredIdentity(run.session.state.creds)) return false
+      await assertOwner(run)
+      if (run.terminal) return false
+      // The library persists its mutable credentials object.
+      if (registeredIdentity(run.session.state.creds) !== run.identity)
+        throw new Error('Cambió la identidad de la sesión de WhatsApp.')
+      // The confirmed device no longer needs the provisional pairing code.
+      delete run.session.state.creds.pairingCode
+      await run.session.saveCreds()
+      return true
+    })
+    run.persisting = save.catch(() => {
+      terminal(run, 'error', 'session-verification-failed')
+      return false
+    })
+    return run.persisting
+  }
+
+  async function deliver(run, event) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await onEvent(event)
+        return true
+      } catch {
+        if (run.terminal || run.stopping || attempt >= retryDelays.length) return false
+        await wait(retryDelays[attempt])
+        if (run.terminal || run.stopping) return false
+      }
+    }
+  }
+
+  function gap(run, reason) {
+    if (run.terminal || run.stopping || run.gap) return
+    run.gap = reason
+    publish('error', { reason })
+  }
+
+  function flush(run) {
+    if (run.delivering || !run.ready || run.terminal || !run.pending.length) return
+    run.delivering = Promise.resolve().then(async () => {
+      while (run.pending.length && !run.terminal) {
+        const { event, bytes } = run.pending.shift()
+        run.pendingBytes -= bytes
+        if (!(await deliver(run, event))) {
+          if (run.stopping) break
+          gap(run, 'archive-delivery-failed')
+        }
+      }
+    }).finally(() => {
+      run.delivering = undefined
+    })
+  }
+
+  function enqueue(run, event, initialHistory = false) {
+    if (!event || run.terminal || run.stopping) return
+    if (!run.identity && !registeredIdentity(run.session.state.creds)) return
+    const bytes = 256 + Buffer.byteLength(event.text ?? '', 'utf8')
+    if (run.pending.length >= maxPending || run.pendingBytes + bytes > maxPendingBytes) {
+      if (!initialHistory) gap(run, 'archive-queue-full')
+      return
+    }
+    run.pending.push({ event, bytes })
+    run.pendingBytes += bytes
+    flush(run)
+  }
+
+  function acceptMessages(run, messages, history) {
+    if (run.terminal || run.stopping) return
+    if (!history) {
+      for (const raw of messages ?? []) enqueue(run, messageEvent(raw, run.metadata))
+      return
+    }
+    if (!limit || run.historyKeys.size >= limit) return
+    const ordered = (messages ?? []).filter(message => {
+      const sentAt = timestamp(message?.messageTimestamp)
+      return sentAt && sentAt >= run.historySince && sentAt <= seconds() + 300
+    }).sort((a, b) => Number(b.messageTimestamp) - Number(a.messageTimestamp))
+    const recent = []
+    for (const raw of ordered) {
+      const event = messageEvent(raw, run.metadata)
+      if (!event) continue
+      const key = JSON.stringify([event.chatId, event.id, event.kind])
+      if (run.historyKeys.has(key)) continue
+      run.historyKeys.add(key)
+      recent.push(event)
+      if (run.historyKeys.size >= limit) break
+    }
+    for (const event of recent.reverse()) enqueue(run, event, true)
+  }
+
+  function observe(run) {
+    const events = run.socket.ev
+    const metadata = run.metadata
+    events.on('creds.update', () => {
+      if (registeredIdentity(run.session.state.creds)) void persist(run)
+    })
+    for (const type of ['chats.upsert', 'chats.update', 'contacts.upsert', 'contacts.update', 'groups.upsert', 'groups.update'])
+      events.on(type, entries => metadata.update(entries))
+    events.on('lid-mapping.update', mapping => metadata.mapping(mapping))
+    events.on('messages.upsert', ({ type, messages }) => {
+      if (type === 'notify' || (type === 'append' && run.startedLinked)) {
+        acceptMessages(run, messages, false)
+      } else if (type === 'append') {
+        // WhatsApp also labels messages caught up after a network outage
+        // as append. Only messages predating this pairing use the initial cap.
+        const history = []
+        for (const raw of messages ?? []) {
+          if (run.linkedAt && timestamp(raw?.messageTimestamp) >= run.linkedAt)
+            enqueue(run, messageEvent(raw, metadata))
+          else history.push(raw)
+        }
+        acceptMessages(run, history, true)
+      }
+    })
+    events.on('messaging-history.set', ({ chats, contacts, messages, lidPnMappings }) => {
+      for (const mapping of lidPnMappings ?? []) metadata.mapping(mapping)
+      metadata.update(contacts)
+      metadata.update(chats)
+      acceptMessages(run, messages, true)
+    })
+    events.on('messages.delete', ({ keys }) => {
+      // A bulk delete has no stable message IDs and cannot be mapped precisely.
+      for (const key of keys ?? []) enqueue(run, deletionEvent(key, metadata, seconds()))
+    })
+    events.on('messages.update', updates => {
+      for (const { key, update } of updates) {
+        if (!isRevoke(update)) continue
+        enqueue(run, deletionEvent(key, metadata, timestamp(update.messageTimestamp) ?? seconds()))
+      }
+    })
+    events.on('connection.update', update => updateConnection(run, update))
+  }
+
+  function updateConnection(run, { connection, qr, isNewLogin, lastDisconnect }) {
+    if (run.terminal || run.stopping) return
+    if (connection === 'connecting') publish('connecting')
+    if (isNewLogin) {
+      run.qr = undefined
+      publish('connecting')
+    }
+    if (typeof qr === 'string' && qr.length && qr.length <= 8192) {
+      run.qr = qr
+      if (!run.pairing) publish('qr', { qr })
+    }
+    if (connection === 'open') {
+      run.qr = undefined
+      const sequence = ++run.sequence
+      if (!registeredIdentity(run.session.state.creds)) {
+        terminal(run, 'error', 'unverified-session')
+        return
+      }
+      void persist(run).then(saved => {
+        if (!saved || run.terminal || run.stopping) return
+        run.linkedAt ??= seconds()
+        run.ready = true
+        flush(run)
+        if (sequence === run.sequence) {
+          if (run.gap) publish('error', { reason: run.gap })
+          else publish('connected')
+        }
+      })
+    }
+    if (connection === 'close') {
+      run.qr = undefined
+      ++run.sequence
+      const status = lastDisconnect?.error?.output?.statusCode
+      if (status === DisconnectReason.loggedOut) {
+        terminal(run, 'logged_out', 'device-unlinked')
+      } else if (fatalDisconnects.has(status)) {
+        terminal(run, 'error', 'session-rejected')
+      } else {
+        publish('disconnected')
+      }
+    }
+  }
+
+  function start() {
+    return serialize(async () => {
+      if (current) return
+      publish('connecting')
+      let run
+      try {
+        const session = await privateSession(directory, openSession)
+        run = {
+          session, metadata: createMetadata(), pending: [], pendingBytes: 0, persisting: Promise.resolve(),
+          historyKeys: new Set(), historySince: seconds() - historyDays * 86400, sequence: 0
+        }
+        current = run
+        const creds = session.state.creds
+        run.startedLinked = !!registeredIdentity(creds)
+        if (registeredIdentity(creds)) {
+          await assertOwner(run)
+        } else {
+          if (creds.account) throw new Error('El dispositivo vinculado no tiene una identidad válida.')
+          // A stopped code request must not be reloaded as a logged-in session.
+          delete creds.me
+          delete creds.pairingCode
+          creds.registered = false
+        }
+        run.socket = makeSocket({
+          auth: session.state,
+          autoConnect: false,
+          logger: DEFAULT_CONNECTION_CONFIG.logger.child({}, { level: 'silent' }),
+          markOnlineOnConnect: false,
+          syncFullHistory: false,
+          shouldSyncHistoryMessage: message => allowedHistory(message, limit),
+          getMessage: async () => undefined,
+          defaultQueryTimeoutMs: 20000,
+          reconnect(context) {
+            if (run.terminal || run.stopping) return false
+            return defaultReconnectPolicy({ ...context, isLoggedIn: !!registeredIdentity(creds) })
+          }
+        })
+        observe(run)
+        void run.socket.connect().catch(() => {
+          if (!run.terminal && !run.stopping) terminal(run, 'disconnected', 'connection-closed')
+        })
+      } catch {
+        if (run) await close(run)
+        publish('error', { reason: 'session-start-failed' })
+        throw new Error('No se pudo iniciar la sesión de WhatsApp.')
+      }
+    })
+  }
+
+  async function requestPairingCode(phone) {
+    const normalized = typeof phone === 'string' ? phone.replace(/[()\s-]/g, '').replace(/^\+/, '') : ''
+    if (!/^[1-9]\d{6,14}$/.test(normalized)) throw new Error('Introduce un número con prefijo internacional.')
+    const run = current
+    if (!run?.qr || run.terminal || run.stopping || registeredIdentity(run.session.state.creds))
+      throw new Error('Espera a que aparezca el QR de vinculación.')
+    if (run.pairing) throw new Error('Ya se está solicitando un código de vinculación.')
+    run.pairing = true
+    try {
+      const code = await run.socket.requestPairingCode(normalized)
+      if (run.stopping || run.terminal || current !== run || typeof code !== 'string' || !/^[A-Z0-9]{8}$/i.test(code))
+        throw new Error('Código no disponible.')
+      return code
+    } catch {
+      throw new Error('WhatsApp no pudo generar un código. Inténtalo otra vez.')
+    } finally {
+      run.pairing = false
+      if (run.qr && !run.terminal && !run.stopping) publish('qr', { qr: run.qr })
+    }
+  }
+
+  return { start, stop: () => serialize(() => current && close(current, 'disconnected')), requestPairingCode }
+}

@@ -1,0 +1,20 @@
+[Unit]
+Description=Archivo familiar de WhatsApp y MCP
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=true
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+WorkingDirectory=%h/whatsapp-drive
+ExecStart=%h/whatsapp-drive/prod iniciar
+ExecStop=%h/whatsapp-drive/prod parar
+TimeoutStartSec=240
+TimeoutStopSec=360
+Restart=on-failure
+RestartSec=45
+UMask=0077
+
+[Install]
+WantedBy=default.target

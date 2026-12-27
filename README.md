@@ -1,6 +1,8 @@
 # WhatsApp por MCP
 
-**Para varias cuentas o un dominio fijo, sigue [la guía familiar](FAMILIA.md).** Todos añaden la misma URL. Cada titular vincula su teléfono y accede con un permiso individual. Los servicios y las copias se ejecutan en contenedores con `./familia`.
+**Para la instalación actual usa [Producción y conexión desde el móvil](PRODUCCION.md).** La versión 0.4 usa PostgreSQL, acceso por invitación, QR o código de vinculación y un único MCP. El comando de administración es `./prod`.
+
+La [versión familiar 0.3](FAMILIA.md) con SQLite y el modo personal son instalaciones anteriores e independientes.
 
 ## Modo personal y demo
 

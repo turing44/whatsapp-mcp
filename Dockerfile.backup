@@ -1,0 +1,6 @@
+FROM docker.io/library/node:24-alpine3.23
+RUN apk add --no-cache postgresql18-client age sqlite tar
+COPY --chmod=755 scripts/pg-backup.sh /usr/local/bin/pg-backup
+USER node
+ENTRYPOINT ["/usr/local/bin/pg-backup"]
+CMD ["loop"]

@@ -1,8 +1,8 @@
 # PostgreSQL y paso a producción
 
-## Estado
+## Alcance del ensayo inicial
 
-El despliegue familiar 0.3.0 sigue atendiendo con SQLite. Este directorio contiene la primera migración SQL del archivo de conversaciones y una prueba independiente. El script de pruebas no lee `family-data`, no modifica el MCP ni instala una base permanente. No apliques el SQL al servicio activo. Faltan la integración con Node, la administración de identidades, el importador y las copias del sistema completo.
+Este documento conserva la evaluación de diseño previa a la versión 0.4. El [despliegue actual](../../PRODUCCION.md) aplica las migraciones 001 a 004 en una instalación nueva. El ensayo descrito aquí utiliza solo la 001 y no modifica las otras instalaciones. Para probar las migraciones restantes usa los scripts de integración de la guía actual.
 
 ## Elección de base de datos
 

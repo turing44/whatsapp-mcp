@@ -18,3 +18,9 @@
 !scripts/**
 !test
 !test/**
+!db
+!db/postgres
+!db/postgres/*.sql
+!Dockerfile.backup
+!Dockerfile.production
+!prod
