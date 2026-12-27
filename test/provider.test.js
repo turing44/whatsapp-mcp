@@ -172,19 +172,45 @@ test('Un historial limitado conserva texto reciente, nombres, autores y borrados
   ] })
   await setImmediate()
 
-  assert.deepEqual(env.stored.map(event => event.id),
+  assert.deepEqual(env.stored.filter(event => event.kind !== 'mapping').map(event => event.id),
     ['history-2', 'history-1', 'linked-device', 'direct', 'direct', 'history-2', 'after-link'])
+  assert.deepEqual(env.stored[3], { kind: 'mapping', lid: '13@lid', pn: '447900111222@s.whatsapp.net' })
   assert.deepEqual(env.stored[0], {
     kind: 'message', chatId: group, id: 'history-2', isGroup: true, sentAt: recent - 120,
     sender: '98765@s.whatsapp.net', text: 'https://example.test history-2', chatName: 'Familia'
   })
   assert.equal(env.stored[2].sender, null)
-  assert.equal(env.stored[3].chatName, 'Ana')
-  assert.equal(env.stored[3].chatId, '447900111222@s.whatsapp.net')
-  assert.deepEqual(env.stored[4], {
-    kind: 'delete', chatId: '447900111222@s.whatsapp.net', id: 'direct', sentAt: recent, isGroup: false
+  assert.equal(env.stored[4].chatName, 'Ana')
+  assert.equal(env.stored[4].chatId, '13@lid')
+  assert.deepEqual(env.stored[5], {
+    kind: 'delete', chatId: '13@lid', id: 'direct', sentAt: recent, isGroup: false
   })
-  assert.equal(env.stored[5].kind, 'delete')
+  assert.equal(env.stored[6].kind, 'delete')
+})
+
+test('La identidad confirmada admite el LID alternativo sin aceptar otro número', async t => {
+  const verified = []
+  const lid = '123456789@lid'
+  const env = await setup(t, {
+    async verifyOwner(...addresses) { verified.push(addresses) }
+  }, { me: { id: own }, account: { paired: true } })
+  await env.provider.start()
+  env.open()
+  await setImmediate()
+  env.creds.me = { id: own, lid }
+  env.ev.emit('creds.update', env.creds)
+  await setImmediate()
+  env.creds.me = { id: lid }
+  env.ev.emit('creds.update', env.creds)
+  env.notify([text('after-alternate')])
+  await setImmediate()
+  assert.deepEqual(verified, [[own], [own, lid]])
+  assert.equal(env.stored.at(-1)?.id, 'after-alternate')
+
+  env.creds.me = { id: '448888888888@s.whatsapp.net', lid }
+  env.ev.emit('creds.update', env.creds)
+  await setImmediate()
+  assert.deepEqual(env.statuses.at(-1), { state: 'error', reason: 'session-verification-failed' })
 })
 
 test('La ingestión espera a verificar la cuenta y reintenta escrituras en orden', async t => {
@@ -290,4 +316,64 @@ test('SQLite recupera la identidad confirmada y descarta la del código incomple
   assert.equal(linked.state.creds.me.id, own)
   assert.equal(linked.state.creds.pairingCode, undefined)
   linked.close()
+})
+
+test('Tras agotar reintentos, el receptor reinicia con la cola pendiente y confirma en orden', async t => {
+  const attempts = []
+  let offline = true
+  const env = await setup(t, {
+    async onEvent(event) {
+      attempts.push(event.id)
+      if (offline) throw Error('Base temporalmente no disponible')
+    }
+  }, { me: { id: own }, account: { paired: true } })
+  await env.provider.start()
+  env.open()
+  env.notify([text('primero'), text('segundo')])
+  await setImmediate()
+  assert.equal(env.statuses.at(-1).reason, 'archive-delivery-failed')
+  assert.deepEqual(attempts, Array(4).fill('primero'))
+  await env.provider.stop()
+  offline = false
+  await env.provider.start()
+  env.open()
+  await setImmediate()
+  assert.deepEqual(attempts.slice(4), ['primero', 'segundo'])
+  await env.provider.stop()
+  await env.provider.start()
+  await setImmediate()
+  assert.equal(attempts.length, 6)
+})
+
+test('El historial provisional rechazado no se guarda en la cola del perfil',async t=>{
+  const gate=Promise.withResolvers()
+  const env=await setup(t,{verifyOwner:()=>gate.promise})
+  await env.provider.start()
+  env.confirm()
+  env.notify([text('no-autorizado')])
+  gate.reject(Error('denegado'))
+  await setImmediate()
+  await env.provider.stop()
+  const {openOutbox}=await import('../src/providers/outbox.js')
+  const box=openOutbox(env.directory,{now:()=>now})
+  try {assert.equal(box.status().pending,0)} finally {box.close()}
+})
+
+test('Un cambio de representación del mismo titular conserva la cola entre reinicios',async t=>{
+  let blocked=true
+  const received=[]
+  const env=await setup(t,{
+    verifyOwner:async()=>({ownerId:'huella-estable'}),
+    async onEvent(event){if(blocked) throw Error(); received.push(event.id)}
+  },{me:{id:own},account:{paired:true}})
+  await env.provider.start()
+  env.open()
+  env.notify([text('pn-a-lid')])
+  await setImmediate()
+  await env.provider.stop()
+  env.creds.me={id:'12345@lid'}
+  blocked=false
+  await env.provider.start()
+  await setImmediate()
+  assert.deepEqual(received,['pn-a-lid'])
 })

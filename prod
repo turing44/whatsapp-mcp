@@ -16,7 +16,13 @@ if [[ $action == ayuda ]]; then
 ./prod admin correo                     Crear una invitación privada de administrador
 ./prod activar                          Configurar el túnel y crear mi invitación
 ./prod token                            Guardar en privado el token de Cloudflare
-./prod estado                           Consultar los contenedores
+./prod estado                           Comprobar servicios, túnel y última copia
+./prod corte                            Detener la fuente y producir la última copia de migración
+./prod cancelar-corte                   Volver a habilitar el arranque en la fuente
+./prod privacidad                       Exportar bajas y plazos vigentes para una restauración
+./prod revisar FICHERO                  Aplicar bajas y plazos antes de publicar
+./prod publicar                         Publicar el túnel tras una restauración
+./prod verificar COPIA CLAVE            Ensayar la recuperación en un destino desechable
 ./prod parar                            Apagar sin borrar datos
 ./prod copia                            Crear copia local cifrada
 ./prod restaurar COPIA CLAVE            Recuperar en una instalación vacía
@@ -39,32 +45,56 @@ case $engine in
 esac
 image=localhost/wa-production:0.4.0
 backup=localhost/wa-backup:0.4.0
-postgres=docker.io/library/postgres:18-bookworm
-cloud=docker.io/cloudflare/cloudflared:2026.12.2
+postgres_ref=docker.io/library/postgres:18-bookworm@sha256:d010eedf02d9fddccef1645e12d6ea4154b2b412606e130bc2149740613fcbc0
+cloud_ref=docker.io/cloudflare/cloudflared:2026.12.2@sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e4
 data="$base/production-data"
 [[ ! -L "$data" ]] || fail 'Directorio de datos inválido.'
 mkdir -p "$data"
-exec 8>"$data/.manage"
+[[ -O "$data" && ! -L "$data/.manage" ]] || fail 'Directorio de datos o bloqueo inválido.'
+exec 8>>"$data/.manage"
 flock -n 8 || fail 'Espera a que termine la operación en curso.'
 run() { "$engine" "$@" 8>&-; }
 private() { [[ -t 0 && -t 1 ]] || fail 'Usa una terminal privada.'; }
 exists() { run container inspect "$stack-$1" >/dev/null 2>&1; }
 running() { [[ $(run inspect -f '{{.State.Running}}' "$stack-$1" 2>/dev/null || true) == true ]]; }
 roles=(tunnel backup provider web db)
+record() {
+  printf '%s\n' "$2" >"$1.new"
+  sync -f "$1.new"
+  mv -fT -- "$1.new" "$1"
+  sync -f "$(dirname -- "$1")"
+}
+binding="$stack $engine"
+[[ ! -L "$data/.installation" ]] || fail 'Vínculo de la instalación inválido.'
+if [[ -f $data/.installation ]]; then
+  [[ $(cat "$data/.installation") == "$binding" ]] || fail 'El directorio de datos pertenece a otra instalación o motor.'
+else
+  existing=$(run ps -a --filter "label=wa.prod.directory=$base" --format '{{.Names}}')
+  for name in $existing; do
+    [[ $name == "$stack-"* ]] || fail 'El directorio de datos pertenece a otra instalación.'
+  done
+  if [[ -z $existing && ( -e $data/database || -e $data/config/app/settings.json ) && $binding != 'wa-prod podman' ]]; then
+    fail 'No se pudo identificar la instalación existente en este motor.'
+  fi
+  record "$data/.installation" "$binding"
+fi
 for role in "${roles[@]}"; do
   if exists "$role"; then
     [[ $(run inspect -f '{{index .Config.Labels "wa.prod.directory"}}' "$stack-$role") == "$base" ]] ||
       fail "El nombre $stack-$role pertenece a otra instalación."
   fi
 done
-mkdir -p "$data"/{config/app,config/tunnel,sessions,ipc,pgsocket,backups,keys,checks}
+layout() {
+  mkdir -p "$data"/{config/app,config/tunnel,sessions,ipc,pgsocket,backups,keys,checks}
+}
+layout
 common=(--user "$user" --read-only --cap-drop=ALL --security-opt=no-new-privileges)
 dbmount=(-v "$data/pgsocket:/run/postgresql:ro,z")
 tmp=(--tmpfs /tmp:size=64m,mode=1777)
 space=${WA_BACKUP_TMP_GB:-2}
 [[ $space =~ ^[1-9][0-9]?$ ]] || fail 'WA_BACKUP_TMP_GB debe ser un número entero positivo.'
 bk=(--tmpfs "/tmp:size=${space}g,mode=1777" --network=none)
-label=(--label "wa.prod.directory=$base")
+label=(--label "wa.prod.directory=$base" --label "wa.prod.engine=$engine")
 service() {
   local name=$1
   shift
@@ -87,6 +117,7 @@ sql() {
     exec psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d postgres'
 }
 database() {
+  mkdir -p "$data/database"
   secret "$data/config/admin-password"
   # El subdirectorio de PGDATA pertenece al UID interno de PostgreSQL.
   chmod 711 "$data/database"
@@ -110,100 +141,345 @@ migrate() {
     printf "CREATE ROLE wa_app LOGIN PASSWORD '%s';\n" "$pw" | sql
   fi
   printf 'CREATE TABLE IF NOT EXISTS public.wa_migrations(version text PRIMARY KEY, applied timestamptz DEFAULT now());' | sql
+  local script version
+  local -a pending=()
   for script in db/postgres/[0-9][0-9][0-9]_*.sql; do
     version=${script##*/}
     [[ $version =~ ^[0-9]{3}_[a-z_]+\.sql$ ]] || fail 'Nombre de migración inválido.'
     if [[ -z $(printf "SELECT 1 FROM public.wa_migrations WHERE version='%s';" "$version" | sql) ]]; then
       if running web || running provider || running backup; then fail 'Para aplicar nuevas migraciones usa ./prod actualizar.'; fi
       echo "Aplicando $version"
-      grep -qx 'COMMIT;' "$script" || fail 'Migración sin COMMIT.'
-      sed "s/^COMMIT;$/RESET ROLE; INSERT INTO public.wa_migrations VALUES ('$version'); COMMIT;/" "$script" | sql
+      [[ $(awk '/^BEGIN;$/ {b++} /^COMMIT;$/ {c++} END {print b,c}' "$script") == '1 1' ]] ||
+        fail 'La migración requiere un BEGIN y un COMMIT.'
+      pending+=("$script")
     fi
   done
+  if (( ${#pending[@]} )); then
+    {
+      printf 'BEGIN;\n'
+      for script in "${pending[@]}"; do
+        sed -e '/^BEGIN;$/d' -e '/^COMMIT;$/d' "$script" || exit 1
+        printf "\nRESET ROLE; INSERT INTO public.wa_migrations VALUES ('%s');\n" "${script##*/}"
+      done
+      printf 'COMMIT;\n'
+    } | sql
+  fi
 }
 init_key() {
   run run --rm "${common[@]}" "${bk[@]}" -v "$data/keys:/keys:rw,z" -v "$data/backups:/backups:rw,z" "$backup" init-key
 }
-backup_args=("${common[@]}" "${bk[@]}" "${dbmount[@]}" -v "$data/config:/config:ro,z" -v "$data/sessions:/sessions:ro,z" -v "$data/backups:/backups:rw,z" -v "$data/checks:/checks:rw,z")
+backup_service() {
+  local mode=$1
+  local volumes=("${common[@]}" "${bk[@]}" "${dbmount[@]}" -v "$data/config:/config:ro,z"
+    -v "$data/sessions:/sessions:ro,z" -v "$data/backups:/backups:rw,z" -v "$data/checks:/checks:rw,z")
+  if [[ $mode == loop ]]; then
+    service backup "${volumes[@]}" "$backup" loop
+  else
+    run run --rm "${volumes[@]}" "$backup" "$mode"
+  fi
+}
+latest_metadata() {
+  local extra
+  [[ -f $data/checks/last-artifact ]] &&
+    read -r last_time last_file last_size last_hash extra <"$data/checks/last-artifact" &&
+    [[ -z $extra && $last_time =~ ^[0-9]{10}$ && $last_size =~ ^[1-9][0-9]*$ &&
+       $last_file =~ ^wa-(pg|migration|update)-[0-9]{8}T[0-9]{6}Z\.age$ && $last_hash =~ ^[a-f0-9]{64}$ &&
+       -f $data/backups/$last_file && ! -L $data/backups/$last_file ]] &&
+    [[ $(stat -c %s -- "$data/backups/$last_file") == "$last_size" ]]
+}
+verify_latest() {
+  printf '%s  %s\n' "$last_hash" "$data/backups/$last_file" | sha256sum --status -c
+}
+web_probe() {
+  local mode=$1
+  run exec "$stack-web" node -e '
+    const mode=process.argv[1]
+    async function check() {
+      const url=mode==="edge" ? "http://127.0.0.1:2000/ready"
+        : mode==="web" ? "http://127.0.0.1:8787/healthz"
+        : JSON.parse(require("node:fs").readFileSync("/config/settings.json","utf8")).origin+"/healthz?check="+Date.now()
+      const controller=AbortSignal.timeout(2500)
+      const res=await fetch(url,{signal:controller,redirect:"error",headers:{"cache-control":"no-cache"}})
+      return res.ok && (mode==="edge" || (await res.json()).ok===true)
+    }
+    check().then(ok=>{process.exitCode=ok?0:1},()=>{process.exitCode=1})
+    ' "$mode"
+}
+start_services() {
+  init_key || return 1
+  service provider "${common[@]}" "${tmp[@]}" --network="$network" --log-driver=none \
+    -v "$data/ipc:/ipc:rw,z" -v "$data/sessions:/sessions:rw,z" "$image" bridge || return 1
+  service web "${common[@]}" "${tmp[@]}" --network="$network" "${dbmount[@]}" \
+    -v "$data/ipc:/ipc:rw,z" -v "$data/checks:/checks:ro,z" -v "$data/config/app:/config:ro,z" "$image" serve || return 1
+  run exec "$stack-web" node -e '
+    (async()=>{for(let i=0;i<60;i++){
+      try{if((await fetch("http://127.0.0.1:8787/healthz",{signal:AbortSignal.timeout(2000)})).ok)return}catch{}
+      await new Promise(r=>setTimeout(r,500))
+    }process.exit(1)})()' || { echo 'El MCP no responde.' >&2; return 1; }
+  run exec "$stack-web" node --input-type=module -e '
+    import {client} from "./src/production/ipc.js"
+    for(let i=0;i<20;i++) {
+      try {await client("provider")("status","probe");process.exit(0)}catch{}
+      await new Promise(r=>setTimeout(r,500))
+    }
+    process.exit(1)' || { echo 'No responde el proveedor de WhatsApp.' >&2; return 1; }
+  backup_service loop || return 1
+  for i in {1..150}; do
+    if latest_metadata && (( $(date +%s) - last_time < 4200 )) && verify_latest; then break; fi
+    sleep 1
+  done
+  running backup || { echo 'El contenedor de copias se ha detenido.' >&2; return 1; }
+  if ! latest_metadata || (( $(date +%s) - last_time >= 4200 )) || ! verify_latest; then
+    echo 'Sin copia reciente e íntegra. Revisa el contenedor de copias antes de publicar.' >&2
+    return 1
+  fi
+}
+start_tunnel() {
+  if [[ ! -s $data/config/tunnel/token ]]; then
+    echo 'MCP privado disponible dentro del contenedor. Falta el token para publicar el túnel.'
+    return 0
+  fi
+  service tunnel "${common[@]}" "${tmp[@]}" --network="container:$stack-web" -v "$data/config/tunnel:/run/wa:ro,z" \
+    "$cloud" tunnel --no-autoupdate --metrics 127.0.0.1:2000 run --token-file /run/wa/token || return 1
+  for i in {1..15}; do
+    if web_probe edge; then return; fi
+    sleep 1
+  done
+  echo 'El proceso del túnel está activo, pero no se pudo comprobar su conexión a Cloudflare.' >&2
+  return 1
+}
+freeze() {
+  stop tunnel
+  stop backup
+  # Las versiones anteriores a 0.5 no admiten el cierre HTTP por IPC.
+  if running web && run exec "$stack-web" test -f /app/src/production/monitor.js; then
+    run exec "$stack-web" node --input-type=module -e '
+      import {client} from "./src/production/ipc.js"
+      if(!(await client("ingest")("drain","probe")).drained) process.exit(1)
+    ' || fail 'No se pudo cerrar el panel antes del corte.'
+  fi
+  local exit_code
+  for role in provider web; do
+    if running "$role"; then run stop "$stack-$role" >/dev/null; fi
+    if exists "$role"; then
+      exit_code=$(run inspect -f '{{.State.ExitCode}}' "$stack-$role")
+      # 75 solo indica que quedan eventos persistidos. El corte los rechaza en la instantánea.
+      [[ $exit_code == 0 || ( $role == provider && $exit_code == 75 ) ]] ||
+        fail "Cierre incompleto de $role. Usa ./prod parar antes de reintentar."
+      run rm "$stack-$role" >/dev/null
+    fi
+  done
+}
+tree_version() {
+  find src db/postgres -type f \( -name '*.js' -o -name '*.sql' \) -print0 |
+    sort -z | xargs -0 sha256sum |
+    { cat; sha256sum prod Dockerfile.production Dockerfile.backup package.json package-lock.json scripts/pg-backup.sh scripts/restore-privacy.sql; } |
+    sha256sum | cut -d ' ' -f1
+}
+image_id() {
+  local id
+  id=$(run image inspect -f '{{.Id}}' "$1") || return 1
+  id=${id#sha256:}
+  [[ $id =~ ^[a-f0-9]{64}$ ]] || return 1
+  printf '%s\n' "$id"
+}
+read_release() {
+  local extra
+  [[ -f $1 ]] &&
+    read -r release_version image backup postgres cloud extra <"$1" &&
+    [[ -z $extra && $release_version =~ ^(legacy|[a-f0-9]{64})$ ]] || return 1
+  local id
+  for id in "$image" "$backup" "$postgres" "$cloud"; do
+    [[ $id =~ ^[a-f0-9]{64}$ ]] && run image inspect "$id" >/dev/null || return 1
+  done
+}
+prepare() {
+  local version=$1 id
+  local app_tag="localhost/wa-production:$version" backup_tag="localhost/wa-backup:$version"
+  for dependency in "$postgres_ref" "$cloud_ref"; do
+    run image inspect "$dependency" >/dev/null 2>&1 || run pull "$dependency"
+  done
+  run build -t "$app_tag" -f Dockerfile.production .
+  run build -t "$backup_tag" -f Dockerfile.backup .
+  local -a ids=()
+  for dependency in "$app_tag" "$backup_tag" "$postgres_ref" "$cloud_ref"; do
+    id=$(image_id "$dependency") || fail "No se pudo identificar la imagen $dependency."
+    ids+=("$id")
+  done
+  record "$data/checks/prepared" "$version ${ids[*]}"
+}
+choose_release() {
+  if [[ -f $data/checks/active ]]; then
+    read_release "$data/checks/active" || fail 'Faltan las imágenes activas de esta instalación.'
+  else
+    read_release "$data/checks/prepared" || fail 'Construye las imágenes con ./prod preparar.'
+  fi
+}
+legacy_release() {
+  local role ref id
+  local -a ids=()
+  for role in web backup db tunnel; do
+    case "$role" in
+      web) ref=localhost/wa-production:0.4.0 ;;
+      backup) ref=localhost/wa-backup:0.4.0 ;;
+      db) ref=docker.io/library/postgres:18-bookworm ;;
+      tunnel) ref=docker.io/cloudflare/cloudflared:2026.12.2 ;;
+    esac
+    if exists "$role"; then
+      ref=$(run inspect -f '{{.Image}}' "$stack-$role")
+    fi
+    if ! id=$(image_id "$ref" 2>/dev/null); then
+      [[ $role == tunnel ]] || fail 'No se pudo identificar la versión anterior de producción.'
+      id=$(image_id "$cloud_ref")
+    fi
+    ids+=("$id")
+  done
+  printf '%s\n' "legacy ${ids[*]}"
+}
+migrations_state() {
+  local registered
+  registered=$(printf "SELECT to_regclass('public.wa_migrations') IS NOT NULL;\n" | sql) || return
+  if [[ $registered == t ]]; then
+    printf 'SELECT version FROM public.wa_migrations ORDER BY version;\n' | sql
+  fi
+}
+check_start() {
+  [[ ! -e $data/checks/cut ]] || fail 'La fuente sigue cerrada por el corte de migración.'
+  [[ ! -e $data/checks/update ]] || fail 'Reanuda la actualización con ./prod actualizar.'
+  [[ ! -e $data/checks/restore && ! -e $data/checks/review ]] ||
+    fail 'Completa la restauración y la revisión de bajas y retención.'
+  [[ -s $data/config/app/settings.json ]] || fail 'Configura el dominio primero.'
+}
+start_installation() {
+  check_start
+  choose_release
+  [[ $release_version == "$(tree_version)" ]] || fail 'El código cambió. Usa ./prod actualizar o prepara una instalación nueva.'
+  database
+  migrate
+  start_services || fail 'Revisa los servicios antes de publicar.'
+  if [[ ! -f $data/checks/active ]]; then
+    record "$data/checks/active" "$(cat "$data/checks/prepared")"
+  fi
+  if [[ ! -e $data/checks/unpublished ]]; then start_tunnel; fi
+}
+copy_inputs() {
+  cd "$here"
+  [[ $# == 2 && -f $1 && -f $2 ]] || fail 'Indica una copia cifrada y su clave.'
+  input=$(realpath -- "$1")
+  key=$(realpath -- "$2")
+  cd "$base"
+}
+restore_helper() {
+  local socket_volume=(-v "$data/pgsocket:/run/postgresql:ro,z")
+  run run --rm "${common[@]}" "${bk[@]}" "${socket_volume[@]}" -v "$key:/keys/recovery.agekey:ro,z" \
+    -v "$input:/input/copy.age:ro,z" -v "$data/config:/config:rw,z" -v "$data/sessions:/sessions:rw,z" \
+    "$backup" restore
+}
 case "$action" in
-  actualizar)
-    flock -u 8
-    ./prod copia
-    ./prod preparar
-    ./prod parar
-    ./prod iniciar
-    ;;
   preparar)
-    for dependency in "$postgres" "$cloud"; do run image inspect "$dependency" >/dev/null 2>&1 || run pull "$dependency"; done
-    run build -t "$image" -f Dockerfile.production .
-    run build -t "$backup" -f Dockerfile.backup .
+    [[ ! -e $data/checks/update ]] || fail 'Reanuda la actualización con ./prod actualizar.'
+    prepare "$(tree_version)"
     ;;
   configurar)
     domain=${2:-}
     [[ $domain =~ ^[a-z0-9][a-z0-9.-]*\.[a-z]{2,}$ && $domain != *.trycloudflare.com ]] || fail 'Usa un nombre DNS fijo.'
-    [[ ! -e $data/config/app/settings.json ]] || fail 'Ya existe una configuración.'
+    [[ ! -e $data/config/app/settings.json && ! -e $data/checks/restore ]] || fail 'Ya existe una configuración.'
     secret "$data/config/admin-password"
     secret "$data/config/app/password"
     secret "$data/config/app/secret"
     printf '{"origin":"https://%s","callbacks":[]}\n' "$domain" >"$data/config/app/settings.json"
     echo "Configurado https://$domain/mcp"
     ;;
-  iniciar|migrar)
-    [[ -s $data/config/app/settings.json ]] || fail 'Configura el dominio primero.'
-    mkdir -p "$data/database"
+  iniciar) start_installation ;;
+  migrar)
+    check_start
+    choose_release
+    [[ $release_version == "$(tree_version)" ]] || fail 'El código cambió. Usa ./prod actualizar.'
     database
     migrate
-    if [[ $action == migrar ]]; then exit 0; fi
-    init_key
-    service provider "${common[@]}" "${tmp[@]}" --network="$network" --log-driver=none \
-      -v "$data/ipc:/ipc:rw,z" -v "$data/sessions:/sessions:rw,z" "$image" bridge
-    service web "${common[@]}" "${tmp[@]}" --network="$network" "${dbmount[@]}" \
-      -v "$data/ipc:/ipc:rw,z" -v "$data/checks:/checks:ro,z" -v "$data/config/app:/config:ro,z" "$image" serve
-    run exec "$stack-web" node -e '
-      (async()=>{for(let i=0;i<60;i++){
-        try{if((await fetch("http://127.0.0.1:8787/healthz",{signal:AbortSignal.timeout(2000)})).ok)return}catch{}
-        await new Promise(r=>setTimeout(r,500))
-      }process.exit(1)})()' || fail 'El MCP no responde.'
-    run exec "$stack-web" node --input-type=module -e '
-      import {client} from "./src/production/ipc.js"
-      for(let i=0;i<20;i++) {
-        try {await client("provider")("status","probe");process.exit(0)}catch{}
-        await new Promise(r=>setTimeout(r,500))
-      }
-      process.exit(1)' || fail 'No responde el proveedor de WhatsApp.'
-    service backup "${backup_args[@]}" "$backup" loop
-    for i in {1..30}; do
-      if [[ -s $data/checks/last ]] && (( $(date +%s) - $(cat "$data/checks/last") < 4200 )); then break; fi
-      sleep 1
-    done
-    running backup || fail 'El contenedor de copias se ha detenido.'
-    if [[ ! -s $data/checks/last ]] || (( $(date +%s) - $(cat "$data/checks/last") >= 4200 )); then
-      fail 'Sin copia reciente. Verifica los registros del contenedor de copias antes de publicar.'
+    ;;
+  actualizar)
+    [[ -s $data/config/app/settings.json && ! -e $data/checks/cut &&
+       ! -e $data/checks/restore && ! -e $data/checks/review ]] || fail 'La instalación no está disponible para actualizar.'
+    update="$data/checks/update"
+    version=$(tree_version)
+    if [[ ! -e $update ]]; then
+      prepare "$version"
+      if [[ -f $data/checks/active ]]; then
+        previous=$(cat "$data/checks/active")
+      else
+        previous=$(legacy_release)
+      fi
+      record "$update" "$version $previous"
     fi
-    if [[ -s $data/config/tunnel/token ]]; then
-      service tunnel "${common[@]}" "${tmp[@]}" --network="container:$stack-web" -v "$data/config/tunnel:/run/wa:ro,z" \
-        "$cloud" tunnel --no-autoupdate run --token-file /run/wa/token
-    else
-      echo 'MCP privado disponible dentro del contenedor. Falta el token para publicar el túnel.'
+    read -r candidate previous <"$update"
+    [[ $candidate == "$version" ]] || fail 'Usa el mismo código con el que empezó la actualización.'
+    read_release "$data/checks/prepared" && [[ $release_version == "$candidate" ]] ||
+      fail 'Faltan las imágenes preparadas de la actualización.'
+    freeze
+    if [[ ! -f $data/checks/update-copy ]]; then
+      # PostgreSQL sigue usando la imagen previa hasta terminar la copia.
+      read -r _ _ _ postgres _ <<<"$previous"
+      database
+      baseline=$(migrations_state)
+      record "$data/checks/update-schema" "$baseline"
+      read_release "$data/checks/prepared"
+      backup_service pre-update
+      latest_metadata && verify_latest || fail 'La copia previa a la actualización no supera la comprobación.'
+      record "$data/checks/update-copy" "$last_file $last_hash"
     fi
+    read -r prior_copy prior_hash <"$data/checks/update-copy"
+    printf '%s  %s\n' "$prior_hash" "$data/backups/$prior_copy" | sha256sum --status -c ||
+      fail 'Falta la copia íntegra previa a la actualización.'
+    stop db
+    database
+    if ! (migrate); then
+      if [[ -f $data/checks/update-schema && "$(migrations_state)" == "$(cat "$data/checks/update-schema")" ]]; then
+        stop db
+        read -r release_version image backup postgres cloud <<<"$previous"
+        database
+        # Reinicia también el bucle antiguo de copias para la versión previa a este script.
+        if [[ $release_version == legacy ]]; then
+          service provider "${common[@]}" "${tmp[@]}" --network="$network" --log-driver=none \
+            -v "$data/ipc:/ipc:rw,z" -v "$data/sessions:/sessions:rw,z" "$image" bridge
+          service web "${common[@]}" "${tmp[@]}" --network="$network" "${dbmount[@]}" \
+            -v "$data/ipc:/ipc:rw,z" -v "$data/checks:/checks:ro,z" -v "$data/config/app:/config:ro,z" "$image" serve
+          backup_service loop
+          web_probe web || fail 'La versión anterior está arrancando. Comprueba ./prod estado.'
+        else
+          start_services || fail 'No se pudo reanudar la versión anterior.'
+        fi
+        if [[ ! -e $data/checks/unpublished ]]; then start_tunnel; fi
+        rm -f -- "$update" "$data/checks/update-copy" "$data/checks/update-schema"
+        sync -f "$data/checks"
+        fail 'La migración falló. Se ha vuelto a iniciar la versión anterior.'
+      fi
+      fail 'La migración falló. Se mantiene el corte hasta revisar el estado de PostgreSQL.'
+    fi
+    start_services || fail 'La actualización quedó en mantenimiento. Reanuda con ./prod actualizar.'
+    record "$data/checks/active" "$(cat "$data/checks/prepared")"
+    if [[ ! -e $data/checks/unpublished ]]; then start_tunnel; fi
+    rm -f -- "$update" "$data/checks/update-copy" "$data/checks/update-schema"
+    sync -f "$data/checks"
     ;;
   admin)
+    check_start
     private
     [[ ${2:-} == *@* ]] || fail 'Indica el correo del primer administrador.'
     run exec -it "$stack-web" node src/production/main.js invite "$2"
     ;;
   token|activar)
+    if [[ $action == activar ]]; then check_start; fi
+    [[ ! -e $data/checks/restore ]] || fail 'Completa la restauración antes de guardar un token.'
     private
     if running tunnel; then fail 'Detén el despliegue antes de cambiar el token.'; fi
     read -rs -p 'Token del túnel de Cloudflare: ' token
     echo
     [[ $token =~ ^[A-Za-z0-9_+/=-]{50,}$ ]] || fail 'Token inválido.'
-    printf '%s' "$token" >"$data/config/tunnel/token.new"
-    mv "$data/config/tunnel/token.new" "$data/config/tunnel/token"
+    record "$data/config/tunnel/token" "$token"
     unset token
     if [[ $action == activar ]]; then
-      flock -u 8
-      ./prod iniciar
+      start_installation
       run exec -it "$stack-web" node src/production/main.js invite
     fi
     ;;
@@ -211,28 +487,161 @@ case "$action" in
     for role in "${roles[@]}"; do
       if running "$role"; then echo "$role activo"; else echo "$role detenido"; fi
     done
-    if [[ -s $data/checks/last ]]; then
-      printf 'Última copia completada hace %s minutos.\n' "$(( ( $(date +%s) - $(cat "$data/checks/last") ) / 60 ))"
-    else echo 'No hay constancia de una copia reciente.'; fi
-    if running db; then
+    if [[ -f $data/checks/active ]]; then
+      read -r active_version _ <"$data/checks/active"
+      printf 'Versión activa de producción %s\n' "$active_version"
+    fi
+    if [[ -e $data/checks/cut ]]; then echo 'Origen cerrado para migración.'; fi
+    if [[ -e $data/checks/restore ]]; then echo 'Restauración pendiente de completar.'; fi
+    if [[ -e $data/checks/review ]]; then echo 'Pendiente de revisar bajas y retención.'; fi
+    if [[ -e $data/checks/unpublished ]]; then echo 'Publicación pendiente de autorización.'; fi
+    if [[ -e $data/checks/update ]]; then echo 'Actualización pendiente de completar.'; fi
+    if latest_metadata && verify_latest; then
+      printf 'Última copia íntegra %s, %s bytes, hace %s minutos.\n' "$last_file" "$last_size" "$(( ($(date +%s) - last_time) / 60 ))"
+    else
+      echo 'La última copia no se pudo verificar en disco.'
+    fi
+    if web_probe web; then echo 'Web y PostgreSQL disponibles por la red privada.'; else echo 'Web o PostgreSQL no disponibles.'; fi
+    if running tunnel; then
+      if web_probe edge; then echo 'Túnel conectado a Cloudflare.'; else echo 'Túnel sin conexión a Cloudflare comprobada.'; fi
+      if web_probe public; then echo 'HTTPS público disponible.'; else echo 'HTTPS público no disponible.'; fi
+    fi
+    if running db && [[ ! -e $data/checks/restore && ! -e $data/checks/review ]]; then
       printf "SELECT count(*) || ' cuentas, ' || count(*) FILTER(WHERE linked AND enabled) || ' vinculadas activas' FROM wa_control.links;" | sql
     fi
     ;;
   parar) for role in "${roles[@]}"; do stop "$role"; done ;;
   copia)
+    [[ ! -e $data/checks/cut ]] || fail 'Ejecuta ./prod corte para la copia final.'
+    choose_release
     running db || fail 'Inicia la base de datos primero.'
-    run run --rm "${backup_args[@]}" "$backup" once
+    backup_service once
+    ;;
+  corte)
+    check_start_without_cut() {
+      [[ ! -e $data/checks/update && ! -e $data/checks/restore && ! -e $data/checks/review &&
+         -s $data/config/app/settings.json ]] || fail 'La instalación no está disponible para el corte.'
+    }
+    check_start_without_cut
+    choose_release
+    [[ $release_version == "$(tree_version)" ]] || fail 'Actualiza la instalación antes de ejecutar el corte.'
+    cut="$data/checks/cut"
+    if [[ ! -f $cut ]]; then record "$cut" pending; fi
+    freeze
+    if [[ $(cat "$cut") == pending ]]; then
+      database
+      init_key
+      backup_service cut
+      latest_metadata && [[ $last_file == wa-migration-* ]] && verify_latest ||
+        fail 'La copia final no supera la comprobación.'
+      record "$cut" "$last_file $last_hash"
+    fi
+    stop db
+    read -r final_copy final_hash <"$cut"
+    printf '%s  %s\n' "$final_hash" "$data/backups/$final_copy" | sha256sum --status -c ||
+      fail 'Falta la copia final íntegra.'
+    printf 'Copia final de migración %s\nSHA-256 %s\n' "$data/backups/$final_copy" "$final_hash"
+    ;;
+  cancelar-corte)
+    [[ -f $data/checks/cut ]] || fail 'No hay un corte de migración activo.'
+    rm -- "$data/checks/cut"
+    sync -f "$data/checks"
+    echo 'Arranque habilitado. Usa ./prod iniciar cuando el destino esté apagado.'
     ;;
   restaurar)
-    cd "$here"
-    [[ $# == 3 && -f $2 && -f $3 ]] || fail 'Indica una copia cifrada y su clave.'
-    [[ ! -e $data/database && ! -e $data/config/app/settings.json && ! -e $data/keys/recovery.agekey ]] || fail 'Restaura solo en una instalación nueva.'
-    install -m 600 "$3" "$data/keys/recovery.agekey"
-    mkdir "$data/database"
+    copy_inputs "${@:2}"
+    choose_release
+    restore="$data/checks/restore"
+    digest=$(sha256sum -- "$input")
+    digest=${digest%% *}
+    if [[ -e $restore ]]; then
+      [[ $(cat "$restore") == "$digest" ]] || fail 'Reanuda con la misma copia cifrada.'
+    else
+      [[ ! -e $data/database && ! -e $data/config/app/settings.json && ! -e $data/keys/recovery.agekey ]] ||
+        fail 'Restaura solo en una instalación nueva.'
+      record "$restore" "$digest"
+    fi
+    record "$data/checks/unpublished" restore
+    record "$data/checks/review" restore
+    for role in tunnel backup provider web; do
+      if exists "$role"; then fail 'La restauración requiere un destino sin servicios de aplicación.'; fi
+    done
     database
-    run run --rm "${common[@]}" "${bk[@]}" "${dbmount[@]}" -v "$data/keys:/keys:ro,z" -v "$(realpath "$2"):/input/copy.age:ro,z" \
-      -v "$data/config:/config:rw,z" -v "$data/sessions:/sessions:rw,z" "$backup" restore
-    echo 'Revisa la configuración y las cuentas antes de ejecutar ./prod iniciar.'
+    restore_helper
+    if [[ ! -f $data/keys/recovery.agekey ]]; then
+      install -m 600 -- "$key" "$data/keys/recovery.agekey.new"
+      mv -fT -- "$data/keys/recovery.agekey.new" "$data/keys/recovery.agekey"
+    fi
+    init_key
+    stop db
+    rm -- "$restore"
+    sync -f "$data/checks"
+    echo 'Importa el inventario de privacidad vigente con ./prod revisar FICHERO antes de iniciar.'
+    ;;
+  privacidad)
+    [[ -d $data/database && ! -e $data/checks/restore ]] || fail 'No hay una base disponible.'
+    if ! running db; then
+      choose_release
+      database
+      trap 'stop db' EXIT
+    fi
+    [[ ! -e $data/checks/review ]] || fail 'Genera el inventario en la instalación de origen.'
+    fingerprint=$(sha256sum "$data/config/app/secret")
+    cut_digest=none
+    if [[ -f $data/checks/cut ]]; then
+      read -r _ cut_digest <"$data/checks/cut"
+      [[ $cut_digest =~ ^[0-9a-f]{64}$ ]] || fail 'Completa el corte antes de exportar.'
+    fi
+    sql <<SQL
+SELECT jsonb_build_object(
+  'version', 2, 'source_id', '${fingerprint%% *}', 'cut', '$cut_digest',
+  'issued_at', floor(extract(epoch from statement_timestamp()))::bigint,
+  'users', (SELECT coalesce(jsonb_agg(jsonb_build_object('id',id,'disabled',disabled_at IS NOT NULL) ORDER BY id),'[]')
+            FROM wa_identity.users),
+  'profiles', (SELECT coalesce(jsonb_agg(jsonb_build_object('profile',l.profile,'owner_id',l.owner_id,
+      'days',least(l.retention,a.retention_days),'active',coalesce(a.active,false)) ORDER BY l.profile),'[]')
+               FROM wa_control.links l LEFT JOIN wa.accounts a USING(profile))
+);
+SQL
+    ;;
+  revisar)
+    [[ $# == 2 && -e $data/checks/review && ! -e $data/checks/restore ]] ||
+      fail 'Indica un inventario para una restauración completada.'
+    [[ -s $here/$2 || -s $2 ]] || fail 'Falta el inventario de privacidad.'
+    manifest=$(cd "$here"; base64 -w0 -- "$2")
+    choose_release
+    for role in tunnel backup provider web; do
+      if exists "$role"; then fail 'Detén los servicios de aplicación antes de revisar.'; fi
+    done
+    database
+    trap 'stop db' EXIT
+    { printf '\\set manifest %s\n' "$manifest"; cat scripts/restore-privacy.sql; } | sql >/dev/null
+    rm -- "$data/checks/review"
+    sync -f "$data/checks"
+    echo 'Bajas y plazos aplicados. Revisa las credenciales antes de ejecutar ./prod publicar.'
+    ;;
+  publicar)
+    [[ -e $data/checks/unpublished && -s $data/config/tunnel/token ]] ||
+      fail 'Hace falta una restauración revisada y un token para publicar.'
+    start_installation
+    start_tunnel
+    rm -- "$data/checks/unpublished"
+    sync -f "$data/checks"
+    ;;
+  verificar)
+    copy_inputs "${@:2}"
+    choose_release
+    data=$(mktemp -d "$data/.verify.XXXXXXXX")
+    stack="wa-check-${data##*.}"
+    label=(--label "wa.prod.directory=$data" --label "wa.prod.engine=$engine")
+    trap 'stop db || true; if ! exists db; then podman_cleanup; fi' EXIT
+    podman_cleanup() {
+      if [[ $engine == podman ]]; then run unshare rm -rf -- "$data"; else rm -rf -- "$data"; fi
+    }
+    layout
+    database
+    restore_helper
+    echo 'Ensayo de restauración completado en una base y sesiones desechables.'
     ;;
   *) fail 'Ejecuta ./prod ayuda.' ;;
 esac

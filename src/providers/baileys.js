@@ -1,3 +1,4 @@
+import { openOutbox } from './outbox.js'
 import { constants } from 'node:fs'
 import { chmod, lstat, mkdir, open } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -9,8 +10,6 @@ import {
 import { createMetadata, deletionEvent, isRevoke, messageEvent, phoneAddress, timestamp } from './events.js'
 
 const HistoryType = WAProto.HistorySync.HistorySyncType
-const maxPending = 2000
-const maxPendingBytes = 8 * 1024 * 1024
 const retryDelays = [250, 1000, 3000]
 const fatalDisconnects = new Set([
   DisconnectReason.forbidden, DisconnectReason.multideviceMismatch, DisconnectReason.connectionReplaced
@@ -39,16 +38,21 @@ function allowedHistory({ syncType, fileLength }, historyLimit) {
 
 function registeredIdentity(creds) {
   // requestPairingCode temporarily sets me.id before the phone confirms.
-  return creds.account ? phoneAddress(creds.me?.id) : undefined
+  const primary = creds.account && phoneAddress(creds.me?.id)
+  if (!primary) return
+  const alternative = [creds.me.lid, creds.me.phoneNumber].map(phoneAddress)
+    .find(jid => jid && jid.endsWith('@lid') !== primary.endsWith('@lid'))
+  if (!alternative) return [primary]
+  return primary.endsWith('@lid') ? [alternative, primary] : [primary, alternative]
 }
 
 export function createBaileysProvider({
-  directory, onStatus, onEvent, verifyOwner, historyDays = 7, historyLimit = 1000
+  directory, onStatus, onEvent, verifyOwner: authorizeOwner, outbox, historyDays = 7, historyLimit = 1000
 }, {
   makeSocket = makeWASocket, openSession = useSqliteAuthState, wait = sleep, now = Date.now
 } = {}) {
   if (typeof directory !== 'string' || !directory || typeof onStatus !== 'function' ||
-      typeof onEvent !== 'function' || typeof verifyOwner !== 'function')
+      typeof onEvent !== 'function' || typeof authorizeOwner !== 'function')
     throw new TypeError('Configuración del proveedor de WhatsApp incompleta.')
   if (!Number.isInteger(historyDays) || historyDays < 0 || historyDays > 30 ||
       !Number.isInteger(historyLimit) || historyLimit < 0 || historyLimit > 2000)
@@ -72,6 +76,7 @@ export function createBaileysProvider({
   async function close(run, finalStatus) {
     if (run !== current) return
     run.stopping = true
+    clearTimeout(run.retry)
     run.qr = undefined
     try {
       await run.socket?.destroy()
@@ -81,7 +86,13 @@ export function createBaileysProvider({
         await run.delivering
       } finally {
         run.session.close()
-        current = undefined
+        try {
+          if (run.provisional.length) run.queue?.markLoss(run.provisional.length)
+          run.queue?.stop()
+        } finally {
+          if (!outbox) run.queue?.close()
+          current = undefined
+        }
         if (finalStatus && !run.terminal) publish(finalStatus)
       }
     }
@@ -89,22 +100,31 @@ export function createBaileysProvider({
 
   function terminal(run, state, reason) {
     if (run.terminal || run.stopping) return
+    if (reason === 'outbox-failed') {
+      try { run.queue?.markLoss() } catch { /* El panel también recibe el error de almacenamiento. */ }
+    }
     run.terminal = true
     run.qr = undefined
     publish(state, { reason })
     void serialize(() => close(run)).catch(() => {})
   }
 
-  function assertOwner(run) {
+  async function assertOwner(run) {
     const confirmed = registeredIdentity(run.session.state.creds)
     if (!confirmed) throw new Error('La vinculación de WhatsApp todavía no está verificada.')
-    if (run.identity && confirmed !== run.identity)
+    if (run.holders && (!confirmed.some(jid => run.holders.includes(jid)) ||
+        confirmed.some(jid => run.holders.some(known => known !== jid && known.split('@')[1] === jid.split('@')[1]))))
       throw new Error('La sesión pertenece a otra cuenta de WhatsApp.')
-    if (!run.identity) {
-      run.identity = confirmed
-      run.ownerCheck = Promise.resolve().then(() => verifyOwner(confirmed))
+    if (!run.holders || confirmed.some(jid => !run.holders.includes(jid))) {
+      const checked = await authorizeOwner(...confirmed)
+      run.queueOwner = checked?.ownerId ?? confirmed[0]
+      run.holders = confirmed
+      for (const { owner, event } of run.provisional) {
+        if (confirmed.includes(owner)) enqueue(run, event)
+      }
+      run.provisional = []
+      run.provisionalBytes = 0
     }
-    return run.ownerCheck
   }
 
   function persist(run) {
@@ -113,15 +133,15 @@ export function createBaileysProvider({
       await assertOwner(run)
       if (run.terminal) return false
       // The library persists its mutable credentials object.
-      if (registeredIdentity(run.session.state.creds) !== run.identity)
+      if (!registeredIdentity(run.session.state.creds)?.every(jid => run.holders.includes(jid)))
         throw new Error('Cambió la identidad de la sesión de WhatsApp.')
       // The confirmed device no longer needs the provisional pairing code.
       delete run.session.state.creds.pairingCode
       await run.session.saveCreds()
       return true
     })
-    run.persisting = save.catch(() => {
-      terminal(run, 'error', 'session-verification-failed')
+    run.persisting = save.catch(error => {
+      terminal(run, 'error', error.code === 'RECEIVER_UNAVAILABLE' ? 'session-start-failed' : 'session-verification-failed')
       return false
     })
     return run.persisting
@@ -140,39 +160,62 @@ export function createBaileysProvider({
     }
   }
 
-  function gap(run, reason) {
-    if (run.terminal || run.stopping || run.gap) return
-    run.gap = reason
-    publish('error', { reason })
-  }
-
+  // Un único consumidor por sesión. La fila se elimina después del ACK de PostgreSQL.
   function flush(run) {
-    if (run.delivering || !run.ready || run.terminal || !run.pending.length) return
+    if (run.delivering || run.retry || !run.ready || run.terminal || run.stopping) return
     run.delivering = Promise.resolve().then(async () => {
-      while (run.pending.length && !run.terminal) {
-        const { event, bytes } = run.pending.shift()
-        run.pendingBytes -= bytes
-        if (!(await deliver(run, event))) {
-          if (run.stopping) break
-          gap(run, 'archive-delivery-failed')
+      while (!run.terminal) {
+        const item = run.queue.next([run.queueOwner])
+        if (!item) {
+          if (run.blocked && run.online) publish('connected')
+          run.blocked = false
+          return
         }
+        if (!(await deliver(run, item.event))) {
+          if (!run.stopping && !run.terminal) {
+            run.blocked = true
+            publish('error', { reason: 'archive-delivery-failed' })
+            run.retry = setTimeout(() => {
+              run.retry = undefined
+              flush(run)
+            }, 10000)
+            run.retry.unref()
+          }
+          return
+        }
+        run.queue.confirm(item.id)
       }
-    }).finally(() => {
+    }).catch(() => terminal(run, 'error', 'outbox-failed')).finally(() => {
       run.delivering = undefined
     })
   }
 
-  function enqueue(run, event, initialHistory = false) {
+  function enqueue(run, event) {
     if (!event || run.terminal || run.stopping) return
-    if (!run.identity && !registeredIdentity(run.session.state.creds)) return
-    const bytes = 256 + Buffer.byteLength(event.text ?? '', 'utf8')
-    if (run.pending.length >= maxPending || run.pendingBytes + bytes > maxPendingBytes) {
-      if (!initialHistory) gap(run, 'archive-queue-full')
-      return
-    }
-    run.pending.push({ event, bytes })
-    run.pendingBytes += bytes
-    flush(run)
+    const confirmed = registeredIdentity(run.session.state.creds)
+    if (!confirmed) return
+    const owner = run.holders ? confirmed.find(jid => run.holders.includes(jid)) : confirmed[0]
+    if (!owner) return
+    try {
+      // Datos de la primera sincronización. Nunca escribir texto de un número aún no autorizado.
+      if (!run.holders) {
+        const bytes = Buffer.byteLength(JSON.stringify(event))
+        if (run.provisional.length >= 2000 || run.provisionalBytes + bytes > 8 * 1024 * 1024) {
+          run.queue.markLoss()
+          return false
+        }
+        run.provisionalBytes += bytes
+        run.provisional.push({ owner, event })
+        return true
+      }
+      const accepted = run.queue.push(run.queueOwner, event)
+      if (!accepted) {
+        publish('error', { reason: 'archive-queue-full' })
+        run.blocked = true
+      }
+      flush(run)
+      return accepted
+    } catch { terminal(run, 'error', 'outbox-failed') }
   }
 
   function acceptMessages(run, messages, history) {
@@ -196,7 +239,7 @@ export function createBaileysProvider({
       recent.push(event)
       if (run.historyKeys.size >= limit) break
     }
-    for (const event of recent.reverse()) enqueue(run, event, true)
+    for (const event of recent.reverse()) enqueue(run, event)
   }
 
   function observe(run) {
@@ -266,12 +309,15 @@ export function createBaileysProvider({
         run.ready = true
         flush(run)
         if (sequence === run.sequence) {
-          if (run.gap) publish('error', { reason: run.gap })
-          else publish('connected')
+          run.online = true
+          try { run.queue.connected() } catch { return terminal(run, 'error', 'outbox-failed') }
+          publish('connected')
         }
       })
     }
     if (connection === 'close') {
+      run.online = false
+      try { run.queue.disconnected() } catch { return terminal(run, 'error', 'outbox-failed') }
       run.qr = undefined
       ++run.sequence
       const status = lastDisconnect?.error?.output?.statusCode
@@ -293,14 +339,19 @@ export function createBaileysProvider({
       try {
         const session = await privateSession(directory, openSession)
         run = {
-          session, metadata: createMetadata(), pending: [], pendingBytes: 0, persisting: Promise.resolve(),
+          session, provisional: [], provisionalBytes: 0, persisting: Promise.resolve(),
           historyKeys: new Set(), historySince: seconds() - historyDays * 86400, sequence: 0
         }
+        run.metadata = createMetadata(event => enqueue(run, event))
         current = run
+        run.queue = outbox ?? openOutbox(directory, { now })
+        run.queue.start()
         const creds = session.state.creds
         run.startedLinked = !!registeredIdentity(creds)
         if (registeredIdentity(creds)) {
           await assertOwner(run)
+          run.ready = true
+          flush(run)
         } else {
           if (creds.account) throw new Error('El dispositivo vinculado no tiene una identidad válida.')
           // A stopped code request must not be reloaded as a logged-in session.
@@ -326,9 +377,9 @@ export function createBaileysProvider({
         void run.socket.connect().catch(() => {
           if (!run.terminal && !run.stopping) terminal(run, 'disconnected', 'connection-closed')
         })
-      } catch {
+      } catch (error) {
         if (run) await close(run)
-        publish('error', { reason: 'session-start-failed' })
+        publish('error', { reason: error.code === 'RECEIVER_DENIED' ? 'session-verification-failed' : 'session-start-failed' })
         throw new Error('No se pudo iniciar la sesión de WhatsApp.')
       }
     })

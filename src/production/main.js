@@ -2,7 +2,7 @@ import pg from 'pg'
 import {readFileSync} from 'node:fs'
 import {once} from 'node:events'
 import {createInterface} from 'node:readline/promises'
-import nodemailer from 'nodemailer'
+import {createNotifier,maintainReceivers,smtpDelivery} from './monitor.js'
 import {createIdentity} from './identity.js'
 import {createArchive} from './archive.js'
 import {productionApp,ingestHandler} from './web.js'
@@ -38,64 +38,60 @@ async function start() {
   const archive=createArchive(pool,secret)
   const bridge=client('provider')
   const opts={origin,callbacks,identity,secret,pool,archive,bridge}
-  const ipc=await serveSocket('ingest',ingestHandler(opts))
+  const ingest=ingestHandler(opts)
+  const ipc=await serveSocket('ingest',(action,profile,data)=>
+    action==='drain' && profile==='probe' ? drain() : ingest(action,profile,data))
   const web=productionApp(opts).listen(8787,'127.0.0.1')
   await once(web,'listening')
-  const alerts=new Map()
-  async function notify(name,condition) {
-    if(!condition) { alerts.delete(name); return }
-    const now=Date.now()
-    const first=alerts.get(name)
-    if(!first){alerts.set(name,now);return}
-    if(!smtp?.host || now-first<5*60*1000) return
-    const {host,port=465,user,password,from,to}=smtp
-    const sender=nodemailer.createTransport({host,port,secure:port===465,requireTLS:true,
-      auth:{user,pass:password},disableFileAccess:true,disableUrlAccess:true,connectionTimeout:10000})
-    await sender.sendMail({from,to,subject:'Archivo familiar · Revisar servicio',
-      text:'Se requiere atención en '+origin+'. Incidencia persistente en '+name+'. Revisa el panel y el estado de los contenedores.'}).catch(()=>console.error('No se pudo entregar la alerta por correo.'))
-    alerts.set(name,now+55*60*1000)
-  }
-  let busy=false,last=0
+  const {observe,dispatch}=createNotifier(smtpDelivery(smtp,origin))
+  let active,last=0
+  let monitored=new Set()
   async function maintain() {
-    if(busy) return
-    busy=true
     try {
-      let backupTime=0
-      try {backupTime=Number(readFileSync('/checks/last','utf8'))} catch {}
-      await notify('copias de seguridad',!backupTime || Date.now()/1000-backupTime>4200)
-      const {rows}=await pool.query(`SELECT l.profile FROM wa_control.links l JOIN wa_identity.users u
-        ON u.id=l.owner_id WHERE l.linked AND l.enabled AND u.disabled_at IS NULL`)
-      for(const {profile} of rows) {
-        try {
-          let {state}=await bridge('status',profile)
-          if(state==='offline') ({state}=await bridge('start',profile))
-          await notify('receptor '+profile,state!=='connected')
-        } catch { await notify('proveedor',true).catch(()=>{}) }
-      }
+      let verified=false
+      try {
+        const [stamp,hash]=readFileSync('/checks/verified','utf8').trim().split(' ')
+        const [taken,,,expected]=readFileSync('/checks/last-artifact','utf8').trim().split(' ')
+        const now=Date.now()/1000
+        verified=hash===expected && /^[0-9a-f]{64}$/.test(hash) &&
+          taken<=now && now-taken<4200 && stamp<=now && now-stamp<600
+      } catch {}
+      observe('copias de seguridad',!verified)
+      const {rows}=await pool.query(`SELECT l.profile,l.generation FROM wa_control.links l JOIN wa_identity.users u
+        ON u.id=l.owner_id WHERE l.linked AND l.enabled AND l.consent_at IS NOT NULL AND u.disabled_at IS NULL`)
+      const next=new Set(rows.map(r=>r.profile))
+      for(const profile of monitored) if(!next.has(profile)) observe('receptor '+profile,false)
+      monitored=next
+      await maintainReceivers(rows,bridge,observe)
       if(Date.now()-last>15*60000) {
         await archive.prune()
         await pool.query(`DELETE FROM wa_control.oauth WHERE expires<=now();
-          DELETE FROM wa_control.audit WHERE at < now()-interval '90 days';
-          `)
+          DELETE FROM wa_control.audit WHERE at < now()-interval '90 days';`)
         await identity.prune()
-        alerts.delete('mantenimiento')
         last=Date.now()
       }
-    } catch { console.error('Revisar el mantenimiento del archivo.');await notify('mantenimiento',true).catch(()=>{}) }
-    finally {busy=false}
+      observe('mantenimiento',false)
+    } catch { console.error('Revisar el mantenimiento del archivo.');observe('mantenimiento',true) }
+    finally {dispatch()}
   }
-  await maintain()
-  const timer=setInterval(maintain,60000)
-  const close=async()=>{
+  const tick=()=>{active??=maintain().finally(()=>{active=undefined})}
+  const timer=setInterval(tick,60000)
+  let draining
+  function drain(){
     clearInterval(timer)
-    web.close()
-    ipc.close()
+    draining??=Promise.all([active,new Promise(resolve=>web.close(resolve))]).then(()=>({drained:true}))
+    return draining
+  }
+  const close=async()=>{
+    await drain()
+    await new Promise(resolve=>ipc.close(resolve))
     await archive.close()
     await pool.end()
     process.exit(0)
   }
   process.once('SIGINT',close)
   process.once('SIGTERM',close)
+  tick()
 }
 start().catch(e=>{
   console.error('No se pudo completar la operación. Revisa configuración, correo o conexión.',/^[A-Z0-9_]{2,28}$/.test(e.code??'')?e.code:'')

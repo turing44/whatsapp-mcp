@@ -1,8 +1,10 @@
-# Archivo familiar 0.4 · Guía de producción
+# Archivo familiar 0.5 · Guía de producción
 
 **URL común del conector** — `https://wa.example.com/mcp`
 
 La web sirve para acceder a la cuenta, administrar números e invitar a personas. Las conversaciones se consultan desde un asistente MCP. Cada autorización da acceso de lectura a un WhatsApp. No hay herramientas de envío ni tareas de resumen automático. No se usa Google Drive ni una API de IA de pago.
+
+**Si vienes de la versión 0.4**, revisa [los cambios y las autorizaciones](CAMBIOS-0.5.md). Aplica `./prod actualizar` antes de activar la dirección pública. Los clientes requieren una autorización nueva.
 
 ## Primera activación en la VM preparada
 
@@ -44,7 +46,7 @@ ChatGPT y Claude tienen retornos preconfigurados. Para otro cliente compatible c
 | Contenedor | Responsabilidad y acceso |
 | --- | --- |
 | `wa-prod-web` | Panel, identidad, OAuth, seis herramientas MCP y persistencia de eventos. No monta las sesiones de WhatsApp |
-| `wa-prod-provider` | Puente local y adaptador de WhatsApp. Una sesión SQLite de dispositivo por número, sin credenciales de PostgreSQL |
+| `wa-prod-provider` | Puente local y adaptador de WhatsApp. Sesión y cola SQLite por número, sin credenciales de PostgreSQL |
 | `wa-prod-db` | PostgreSQL 18 sin escucha TCP. Identidades, archivo, roles por número, permisos por fila, OAuth y auditoría |
 | `wa-prod-backup` | Copia cifrada sin red. Usa una conexión administrativa de base de datos y únicamente el destinatario público de age |
 | `wa-prod-tunnel` | cloudflared con token en fichero. Arranca cuando se configura el token |
@@ -90,7 +92,9 @@ cd ~/whatsapp-drive
 ./prod estado
 ```
 
-En una VM ya configurada omite `preparar` y `configurar`. Para actualizar el código, conserva una copia del paquete anterior y ejecuta `./prod actualizar`. Crea una copia, reconstruye imágenes, detiene, aplica migraciones y comprueba disponibilidad. Al usar las mismas etiquetas locales, ejecutar únicamente `iniciar` no sustituye contenedores que ya estaban activos. Las imágenes base usan etiquetas de versión, revisa los parches antes de cada actualización y vuelve a probar la restauración.
+En una VM ya configurada, conserva el paquete anterior, comprueba la copia y ejecuta `./prod actualizar`. La actualización conserva el bloqueo de la instalación, construye las imágenes, detiene el acceso y deja una copia `wa-update-*.age` fuera de la rotación antes de migrar. Aplica las migraciones pendientes en una transacción. Las imágenes se identifican por su contenido. Revisa y actualiza las versiones fijadas antes de publicar cada nueva versión.
+
+Si el proceso se interrumpe, reanuda con el mismo código y `./prod actualizar`. Si un contenedor quedó en un estado de cierre erróneo, usa primero `./prod parar`. Si falla la migración sin modificar el esquema, el lanzador intenta arrancar las imágenes anteriores. Si el esquema ya se confirmó, conserva los datos y la copia previa. Para recuperar la versión anterior, levanta un destino separado compatible con el esquema anterior y valida la restauración antes de cambiar el tráfico. Conserva la instalación original hasta comprobar los mensajes y permisos posteriores a la copia. No reutilices el directorio con otro motor ni otro nombre de instalación.
 
 La unidad `scripts/whatsapp-production.service` supone que el proyecto está en `~/whatsapp-drive`. Para instalar en una nueva VM con systemd de usuario ejecuta `loginctl enable-linger "$USER"` y `systemctl --user enable --now "$PWD/scripts/whatsapp-production.service"`. Si la sesión de terminal no accede al bus, usa `systemctl --user --machine="$USER@.host" status whatsapp-production.service`. Esta unidad coordina el arranque y apagado. Para comprobar los contenedores, usa `./prod estado`. El arranque tras un reinicio físico debe verificarse en una ventana de mantenimiento.
 
@@ -100,22 +104,41 @@ Se crea una copia al iniciar el servicio de copias y otra cada hora. Se conserva
 
 **Una pérdida completa de la VM también destruye las copias locales.** El objetivo de una hora solo cubre fallos con el almacenamiento recuperable y copias correctas. Vigila el espacio libre. El contenedor usa un sistema temporal en memoria de 2 GiB para la copia y la restauración. Si crece el archivo, ajusta `WA_BACKUP_TMP_GB` y valida el consumo de RAM y el tiempo de copia.
 
-1. Para migrar, deja de abrir sesiones nuevas, ejecuta `./prod copia` y detén la instancia anterior cuanto antes. La copia en línea puede dejar fuera actividad posterior al volcado. Deshabilita el arranque en la VM anterior. No ejecutes dos copias con las mismas sesiones.
-2. Transfiere el paquete de código y la copia `.age` a la nueva VM. Transfiere por separado la clave privada. Usa solo copias propias de procedencia comprobada. Cualquiera que conozca el destinatario público podría crear otro archivo cifrado. Verifica su huella mediante un canal de confianza antes de restaurar SQL con privilegios.
-3. En una carpeta nueva con el código extraído y sin datos previos, ejecuta lo siguiente.
+La copia periódica toma primero las sesiones y las colas y después vuelca PostgreSQL. Puede repetir eventos o dejar fuera actividad posterior. El servicio verifica tamaño y huella de la última copia cada cinco minutos y publica el resultado para las alertas. `./prod estado` vuelve a comprobarla. Programa ensayos periódicos con `./prod verificar ~/copia.age ~/recovery.agekey` y la clave privada bajo tu control. El ensayo usa una base desechable y no abre el túnel. Las copias finales y previas a actualizaciones se conservan aparte. Revisa su espacio y caducidad.
+
+### Migración planificada
+
+1. En el origen, desactiva el arranque automático y evita nuevas operaciones. Conserva el código exacto de la versión que se va a trasladar. Ejecuta el corte y exporta el inventario privado después de que termine.
+
+```bash
+umask 077
+./prod corte
+./prod privacidad > ~/privacidad.json
+```
+
+El corte cierra el túnel y la web, mantiene disponible la escritura de los eventos ya recibidos y detiene los receptores. Una cola pendiente impide completar la copia final. En ese caso, con el destino apagado, ejecuta `./prod cancelar-corte`, `./prod parar` y `./prod iniciar`, recupera la conexión y espera a que se vacíen las colas antes de repetir. No ejecutes dos copias con las mismas sesiones.
+
+2. Transfiere el código, el archivo final `wa-migration-*.age` y el inventario a la nueva VM. Lleva la clave privada por separado. Verifica por un canal de confianza la huella SHA-256 mostrada por el corte y la procedencia del inventario. Restaurar SQL implica privilegios administrativos. La validación del inventario comprueba el origen, la fecha y el corte, pero no sustituye un canal de confianza.
+
+3. En una carpeta nueva con el código extraído y sin datos previos, usa la copia final como `~/copia.age`.
 
 ```bash
 ./prod preparar
 ./prod restaurar ~/copia.age ~/recovery.agekey
+./prod revisar ~/privacidad.json
+./prod iniciar
 ./prod estado
 ```
 
-4. Comprueba usuarios, dominio, claves y credenciales restauradas. Las contraseñas, el segundo factor y sus códigos de recuperación vuelven al estado de la copia. Revisa posibles cambios posteriores. Las sesiones web, invitaciones y permisos OAuth se descartan. Las cuentas se restauran en pausa. Si falla la restauración, detén la instalación de destino, conserva aparte el directorio privado parcial e inténtalo en otro destino vacío.
-5. Cuando la VM anterior esté apagada, ejecuta `./prod iniciar`. Si se restauró el token, esto reactiva el túnel. Reanuda los receptores desde la web, vuelve a vincular si WhatsApp invalidó una sesión y autoriza de nuevo cada cliente MCP. Verifica las copias y vuelve a instalar el arranque automático.
+Si se interrumpe la restauración, repite `./prod restaurar` con los mismos archivos. Un marcador impide arrancar el destino a medias. Si los datos discrepan, conserva el directorio para diagnóstico y vuelve a un destino vacío. La revisión aplica las bajas y el plazo de conservación más corto. Para una copia periódica antigua se necesita un inventario vigente de la misma instalación, posterior a la copia. Guarda también ese inventario fuera de la VM y actualízalo al cambiar bajas o plazos. Si lo has perdido, mantén el servicio privado hasta reconstruir esas decisiones de forma fiable.
+
+4. El destino arranca sin publicar. Revisa el dominio, las credenciales y los cambios posteriores a la copia. Contraseñas, segundo factor y códigos de recuperación vuelven a la fecha de la copia. Las sesiones web, invitaciones y permisos OAuth se descartan. Los números quedan en pausa.
+
+5. Con el origen apagado y el destino verificado, usa `./prod token` si falta el token, después `./prod publicar` y `./prod estado`. Reanuda los receptores en la web. Si WhatsApp invalidó una sesión vuelve a vincular el número. Autoriza de nuevo los conectores y verifica el arranque automático.
 
 ## Pruebas y código
 
-`npm ci --ignore-scripts` y `npm test` con Node 24 ejecutan las pruebas locales. Dos pruebas de integración requieren PostgreSQL temporal y se ejecutan con `bash scripts/test-storage.sh`. El ensayo adicional `bash db/postgres/test.sh` verifica el diseño base con 50 cuentas ficticias. Para probar las copias usa `WA_BACKUP_TEST_IMAGE=localhost/wa-backup:0.4.0 bash scripts/test-pg-backup.sh`.
+Con Node 24, ejecuta `npm ci --ignore-scripts` y `npm test`. Las tres pruebas que requieren PostgreSQL temporal se ejecutan con `npm run test:storage`. El ensayo `bash db/postgres/test.sh` verifica el diseño base con 50 cuentas ficticias. Para probar copias, construye el ayudante con `podman build -t localhost/wa-pg-backup-test -f Dockerfile.backup .` y usa `npm run test:backup`. El ensayo `bash scripts/test-release.sh` construye dos instalaciones temporales con Podman, comprueba el bloqueo y la actualización, migra sin túnel y limpia los datos de prueba.
 
 Para el recorrido móvil, `bash scripts/test-production.sh` requiere Podman, Chromium, openssl, playwright-core y la ruta del ejecutable en `CHROMIUM_PATH`. Ejecuta el panel real con HTTPS local, un proveedor simulado y PostgreSQL desechable. El retorno OAuth se intercepta dentro de Chromium. No conecta un teléfono real.
 

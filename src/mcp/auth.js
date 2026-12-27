@@ -1,16 +1,16 @@
-import { randomBytes } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import express from 'express'
 import { mcpAuthRouter } from '@modelcontextprotocol/sdk/server/auth/router.js'
 import { requireBearerAuth } from '@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js'
 import {
-  InvalidClientMetadataError, InvalidGrantError, InvalidScopeError, InvalidTargetError, InvalidTokenError
+  InvalidClientMetadataError, InvalidGrantError, InvalidTargetError, InvalidTokenError
 } from '@modelcontextprotocol/sdk/server/auth/errors.js'
 import { check, sha } from '../archive.js'
+import { accessSeconds, agreedScopes, offlineScope, persistentSeconds, readScope, scopes } from './oauth-scopes.js'
 
 const secret = () => randomBytes(32).toString('base64url')
 const now = () => Math.floor(Date.now()/1000)
-const scopes = ['whatsapp.read','offline_access']
 
 function destination(uri) {
   if (uri === 'https://claude.ai/api/mcp/auth_callback') return 'claude'
@@ -27,7 +27,13 @@ export function openAuth(path,origin,demo,family=false) {
   const db = new DatabaseSync(path,{timeout:3000})
   db.exec(`PRAGMA secure_delete=ON;
     CREATE TABLE IF NOT EXISTS auth (realm TEXT, kind TEXT, hash TEXT, expires INTEGER, data TEXT,
-      PRIMARY KEY(realm,kind,hash))`)
+      PRIMARY KEY(realm,kind,hash));
+    CREATE TABLE IF NOT EXISTS oauth_grants (
+      id TEXT PRIMARY KEY, realm TEXT NOT NULL, client_id TEXT NOT NULL, profile TEXT, scopes TEXT NOT NULL,
+      granted_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, revoked_at INTEGER
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS oauth_grants_binding
+      ON oauth_grants(realm,client_id,coalesce(profile,'')) WHERE revoked_at IS NULL`)
   const realm = origin + (demo ? '/demo' : family ? '/family' : '/real')
   const put = (kind,key,ttl,value) => {
     db.prepare('DELETE FROM auth WHERE expires<=?').run(now())
@@ -35,7 +41,7 @@ export function openAuth(path,origin,demo,family=false) {
       .run(realm,kind,sha(key),now()+ttl,JSON.stringify(value))
   }
   function read(kind,key,consume=false) {
-    if (typeof key !== 'string') return
+    if (typeof key !== 'string' || key.length>512) return
     const action = consume ? 'DELETE' : 'SELECT data'
     const row = db.prepare(`${action} FROM auth WHERE realm=? AND kind=? AND hash=? AND expires>? ${consume?'RETURNING data':''}`)
       .get(realm,kind,sha(key),now())
@@ -54,6 +60,40 @@ export function openAuth(path,origin,demo,family=false) {
       throw error
     }
   }
+  transaction(()=>{
+    // Los permisos anteriores a este esquema carecen de consentimiento verificable.
+    if (db.prepare('PRAGMA user_version').get().user_version===0) {
+      db.exec(`DELETE FROM auth WHERE kind IN ('ticket','code','refresh','access');
+        PRAGMA user_version=1`)
+    }
+  })
+
+  function revokeGrant(id) {
+    db.prepare('UPDATE oauth_grants SET revoked_at=? WHERE realm=? AND id=? AND revoked_at IS NULL')
+      .run(now(),realm,id)
+  }
+  function approve(clientId,profile,selected) {
+    const grantedAt=now()
+    const id=randomUUID()
+    const expires=grantedAt+(selected.includes(offlineScope)?persistentSeconds:accessSeconds)
+    db.prepare(`DELETE FROM oauth_grants WHERE coalesce(revoked_at,expires_at) <= ?`).run(grantedAt-90*86400)
+    db.prepare(`UPDATE oauth_grants SET revoked_at=?
+      WHERE realm=? AND client_id=? AND profile IS ? AND revoked_at IS NULL`).run(grantedAt,realm,clientId,profile)
+    db.prepare('INSERT INTO oauth_grants VALUES(?,?,?,?,?,?,?,NULL)')
+      .run(id,realm,clientId,profile,JSON.stringify(selected),grantedAt,expires)
+    return id
+  }
+  function grant(id, includeRevoked=false) {
+    if (typeof id!=='string') return
+    const row=db.prepare(`SELECT client_id AS clientId,profile,scopes,expires_at AS expires
+      FROM oauth_grants WHERE id=? AND realm=? AND expires_at>?
+      ${includeRevoked?'':'AND revoked_at IS NULL'}`).get(id,realm,now())
+    return row && { ...row, id, scopes:JSON.parse(row.scopes) }
+  }
+  function spendRefresh(key) {
+    db.prepare("UPDATE auth SET kind='spent_refresh' WHERE realm=? AND kind='refresh' AND hash=?")
+      .run(realm,sha(key))
+  }
   function issue(platform,profile=null) {
     check(['chatgpt','claude'].includes(platform),'Elige chatgpt o claude.')
     check(family ? validProfile(profile) : profile===null,'Indica un perfil válido.')
@@ -67,11 +107,18 @@ export function openAuth(path,origin,demo,family=false) {
   function revoke(profile=null) {
     if (family) {
       check(validProfile(profile),'Indica el perfil que quieres revocar.')
-      db.prepare(`DELETE FROM auth WHERE realm=? AND kind IN ('pass','code','refresh','access')
+      db.prepare(`DELETE FROM auth WHERE realm=? AND kind='pass'
         AND json_extract(data,'$.profile')=?`).run(realm,profile)
-    } else db.prepare('DELETE FROM auth WHERE realm=? AND kind!=?').run(realm,'client')
+      db.prepare('UPDATE oauth_grants SET revoked_at=? WHERE realm=? AND profile=? AND revoked_at IS NULL')
+        .run(now(),realm,profile)
+    } else {
+      db.prepare("DELETE FROM auth WHERE realm=? AND kind<>'client'").run(realm)
+      db.prepare('UPDATE oauth_grants SET revoked_at=? WHERE realm=? AND revoked_at IS NULL').run(now(),realm)
+    }
   }
-  return { put,read,issue:(...args)=>transaction(()=>issue(...args)),revoke,family,transaction,close:()=>db.close() }
+  return { put,read,approve,grant,revokeGrant,spendRefresh,
+    issue:(...args)=>transaction(()=>issue(...args)),revoke:(...args)=>transaction(()=>revoke(...args)),
+    family,transaction,close:()=>db.close() }
 }
 
 function page(body) {
@@ -85,10 +132,11 @@ function page(body) {
   <main>${body}</main></html>`
 }
 
-function consent(platform,ticket,demo,family,error='') {
+function consent(platform,ticket,demo,family,selected,error='') {
   return page(`<strong>${demo?'DEMOSTRACIÓN · DATOS FICTICIOS':'ARCHIVO PERSONAL · SOLO LECTURA'}</strong>
   <h1>Conectar ${platform==='chatgpt'?'ChatGPT':'Claude'}</h1>
-  <p>Permitirás que consulte el texto de ${demo?'dos chats de ejemplo':family?'los chats habilitados del perfil asociado a tu código, también los que habilites en el futuro':'todos los chats que habilites para MCP, también en el futuro'}. Podrá mantener el acceso hasta que lo revoques.</p>
+  <p>Permitirás que consulte el texto de ${demo?'dos chats de ejemplo':family?'los chats habilitados del perfil asociado a tu código, también los que habilites en el futuro':'todos los chats que habilites para MCP, también en el futuro'}.
+  ${selected.includes(offlineScope)?'Podrá renovar el acceso durante un máximo de 30 días desde esta autorización.':'Tendrá acceso durante una hora como máximo, sin renovación.'}</p>
   <p>Continúa solo si iniciaste la conexión en tu cuenta. ${demo?'En la terminal de la demo puedes escribir <code>'+platform+'</code> y pulsar Intro. ':''}En otra terminal de la VM puedes ejecutar</p>
   <p><code>${family?'./familia codigo PERFIL '+platform:'./wa code '+platform+(demo?' --demo':'')}</code></p>
   <form method="post" action="/approve" autocomplete="off">
@@ -122,25 +170,29 @@ export function secure(app,store,origin,demo) {
       <p>Selecciona OAuth con registro dinámico (DCR). La aplicación abrirá el formulario de autorización.</p>
       <p>Si ya lo tienes abierto, vuelve a esa pestaña e introduce allí el código.</p>`))
   })
-  function validate(resourceParam,requested) {
+  function validate(resourceParam) {
     if (resourceParam && resourceParam.href !== resource.href) throw new InvalidTargetError('Recurso incorrecto')
-    if (requested?.some(s => !scopes.includes(s))) throw new InvalidScopeError('Solo lectura')
   }
-  function grant(kind,client,key,consume=false) {
+  function credential(kind,client,key) {
     const data = store.read(kind,key)
-    if (!data || client.client_id !== data.clientId || (consume && !store.read(kind,key,true))) {
-      throw new InvalidGrantError('Concesión no válida')
-    }
-    return data
+    const grant = store.grant(data?.grantId)
+    if (!grant || client.client_id !== grant.clientId) throw new InvalidGrantError('Concesión no válida')
+    return { data, grant }
   }
-  function tokens({clientId,profile}) {
-    if (store.family && !validProfile(profile)) throw new InvalidGrantError('Perfil no autorizado')
+  function tokens(grant,selected) {
+    const issuedAt = now()
+    const expires_in = Math.min(accessSeconds,grant.expires-issuedAt)
+    if (expires_in<=0 || (store.family && !validProfile(grant.profile))) {
+      throw new InvalidGrantError('Perfil no autorizado o acceso caducado')
+    }
     const access_token = secret()
-    const refresh_token = secret()
-    const expires_in = 3600
-    store.put('access',access_token,expires_in,{ clientId,profile,expiresAt:now()+expires_in })
-    store.put('refresh',refresh_token,30*86400,{ clientId,profile })
-    return { access_token,token_type:'Bearer',expires_in,refresh_token,scope:scopes.join(' ') }
+    const reply = { access_token,token_type:'Bearer',expires_in,scope:selected.join(' ') }
+    store.put('access',access_token,expires_in,{ grantId:grant.id, scopes:selected,expiresAt:issuedAt+expires_in })
+    if (selected.includes(offlineScope)) {
+      reply.refresh_token=secret()
+      store.put('refresh',reply.refresh_token,grant.expires-now(),{ grantId:grant.id })
+    }
+    return reply
   }
   const provider = {
     clientsStore: {
@@ -156,40 +208,52 @@ export function secure(app,store,origin,demo) {
       }
     },
     async authorize(client,params,res) {
-      validate(params.resource,params.scopes)
+      validate(params.resource)
+      const selected=agreedScopes(params.scopes?.length?params.scopes:[readScope])
       const ticket = secret()
       // Dos autorizaciones en el mismo navegador pueden coexistir.
       const browser = browserCookie(res.req) ?? secret()
       const platform = destination(params.redirectUri)
-      store.put('ticket',ticket,600,{ platform,clientId:client.client_id,params,browser:sha(browser) })
+      store.put('ticket',ticket,600,{ platform,clientId:client.client_id,params:{...params,scopes:selected},browser:sha(browser) })
       res.cookie('__Host-wa',browser,{ secure:true,httpOnly:true,sameSite:'lax',path:'/',maxAge:600000 })
-      formHeaders(res).send(consent(platform,ticket,demo,store.family))
+      formHeaders(res).send(consent(platform,ticket,demo,store.family,selected))
     },
     async challengeForAuthorizationCode(client,code) {
-      return grant('code',client,code).challenge
+      return credential('code',client,code).data.challenge
     },
     async exchangeAuthorizationCode(client,code,_verifier,redirectUri,target) {
       // El SDK ya verificó PKCE S256.
       validate(target)
       return store.transaction(()=>{
-        const data = grant('code',client,code,true)
+        const { data, grant } = credential('code',client,code)
         if (redirectUri && redirectUri !== data.redirect) throw new InvalidGrantError('Retorno incorrecto')
-        return tokens(data)
+        store.read('code',code,true)
+        return tokens(grant,grant.scopes)
       })
     },
     async exchangeRefreshToken(client,token,requested,target) {
-      validate(target,requested)
-      return store.transaction(()=>tokens(grant('refresh',client,token,true)))
+      validate(target)
+      return store.transaction(()=>{
+        const { grant } = credential('refresh',client,token)
+        if (!grant.scopes.includes(offlineScope)) throw new InvalidGrantError('Renovación no autorizada')
+        const selected=agreedScopes(requested,grant.scopes)
+        store.spendRefresh(token)
+        return tokens(grant,selected)
+      })
     },
     async verifyAccessToken(token) {
       const info = store.read('access',token)
-      if (!info || (store.family && !validProfile(info.profile))) throw new InvalidTokenError('Acceso no autorizado')
-      return { ...info,token,scopes,resource,extra:{profile:info.profile} }
+      const grant = store.grant(info?.grantId)
+      if (!grant || (store.family && !validProfile(grant.profile))) throw new InvalidTokenError('Acceso no autorizado')
+      return { token,clientId:grant.clientId,expiresAt:info.expiresAt,scopes:info.scopes,resource,extra:{profile:grant.profile} }
     },
     async revokeToken(client,{ token }) {
-      for (const kind of ['refresh','access']) {
-        if (store.read(kind,token)?.clientId === client.client_id) store.read(kind,token,true)
-      }
+      store.transaction(()=>{
+        for (const kind of ['refresh','spent_refresh','access']) {
+          const grant = store.grant(store.read(kind,token)?.grantId,true)
+          if (grant?.clientId===client.client_id) store.revokeGrant(grant.id)
+        }
+      })
     }
   }
   app.post('/approve',express.urlencoded({ extended:false, limit:'2kb',inflate:false }),(req,res)=>{
@@ -213,11 +277,12 @@ export function secure(app,store,origin,demo) {
       if (!store.read('ticket',ticket,true)) return
       store.read('pass',key,true)
       const value = secret()
-      store.put('code',value,90,{ clientId,profile:binding.profile,challenge:params.codeChallenge,redirect:params.redirectUri })
+      const grantId = store.approve(clientId,binding.profile,params.scopes)
+      store.put('code',value,90,{ grantId,challenge:params.codeChallenge,redirect:params.redirectUri })
       return value
     })
     if (!code) {
-      return formHeaders(res.status(403)).send(consent(pending.platform,ticket,demo,store.family,
+      return formHeaders(res.status(403)).send(consent(pending.platform,ticket,demo,store.family,pending.params.scopes,
         (store.family?'Perfil o código incorrecto, caducado o utilizado. ':'Código incorrecto, caducado o utilizado. ') +
         'Pega el último generado para esta aplicación y este dominio.'))
     }
@@ -235,7 +300,7 @@ export function secure(app,store,origin,demo) {
     clientRegistrationOptions:{ clientSecretExpirySeconds:0 }
   }))
   app.use('/mcp',requireBearerAuth({
-    verifier:provider,requiredScopes:['whatsapp.read'],expectedResource:resource,
+    verifier:provider,requiredScopes:[readScope],expectedResource:resource,
     resourceMetadataUrl:origin+'/.well-known/oauth-protected-resource/mcp'
   }))
 }

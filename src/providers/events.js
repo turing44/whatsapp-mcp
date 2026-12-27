@@ -4,6 +4,7 @@ const chatPattern = /^(?:\d+(?:-\d+)?@g\.us|\d+@(?:s\.whatsapp\.net|lid))$/
 const maxTextLength = 65536
 
 export function chatAddress(value) {
+  if (typeof value !== 'string') return
   const jid = jidNormalizedUser(value).replace(/@hosted$/, '@s.whatsapp.net').replace(/@hosted\.lid$/, '@lid')
   return jid.length <= 80 && chatPattern.test(jid) ? jid : undefined
 }
@@ -24,9 +25,10 @@ export function shortName(value) {
 }
 
 export function messageIdentity(key, metadata) {
-  const chatId = metadata.address(key?.remoteJid, key?.remoteJidAlt)
+  const chatId = chatAddress(key?.remoteJid)
   if (!chatId || typeof key.id !== 'string' || !key.id.length || key.id.length > 100 ||
       /[\x00-\x1f\x7f]/.test(key.id)) return
+  metadata.address(chatId, key?.remoteJidAlt)
   return { chatId, id: key.id, isGroup: chatId.endsWith('@g.us') }
 }
 
@@ -61,7 +63,8 @@ export function messageEvent(message, metadata) {
     }, metadata, sentAt)
   }
   const extended = content?.extendedTextMessage
-  if (metadata.disappearing(identity.chatId) || extended?.contextInfo?.expiration ||
+  const resolvedChat = metadata.address(identity.chatId)
+  if (metadata.disappearing(resolvedChat) || extended?.contextInfo?.expiration ||
       outer?.messageContextInfo?.expiration || content?.messageContextInfo?.expiration || message.ephemeralDuration ||
       message.ephemeralStartTimestamp || message.ephemeralOutOfSync || extended?.viewOnce) return
   const text = content?.conversation ?? extended?.text
@@ -70,10 +73,11 @@ export function messageEvent(message, metadata) {
   if (!body.trim()) return
 
   const sender = key.fromMe ? null : identity.isGroup
-    ? metadata.address(key.participant ?? message.participant, key.participantAlt)
+    ? phoneAddress(key.participant ?? message.participant)
     : identity.chatId
   if (sender === undefined) return
-  const chatName = metadata.name(identity.chatId) ??
+  if (identity.isGroup && sender) metadata.address(sender, key.participantAlt)
+  const chatName = metadata.name(resolvedChat) ??
     (!identity.isGroup && !key.fromMe ? shortName(message.pushName) : undefined)
   return {
     ...identity,
@@ -87,8 +91,9 @@ export function messageEvent(message, metadata) {
 
 // The phone-number JID and the LID can refer to the same contact. Resolve only
 // aliases supplied by WhatsApp and bound memory use of the local metadata.
-export function createMetadata() {
+export function createMetadata(onMapping = () => true) {
   const aliases = new Map()
+  const lids = new Map()
   const labels = new Map()
   const expirations = new Map()
 
@@ -101,26 +106,44 @@ export function createMetadata() {
     if (!a || !b) return
     const lid = a.endsWith('@lid') ? a : b.endsWith('@lid') ? b : undefined
     const phone = a.endsWith('@s.whatsapp.net') ? a : b.endsWith('@s.whatsapp.net') ? b : undefined
-    if (!lid || !phone || aliases.get(lid) === phone) return
-    if (!labels.has(phone) && labels.has(lid)) remember(labels, phone, labels.get(lid))
-    if (expirations.has(lid)) remember(expirations, phone, expirations.get(lid))
-    remember(aliases, lid, phone)
+    if (!lid || !phone) return
+    let entry = aliases.get(lid)
+    if ((entry && entry.phone !== phone) || (lids.has(phone) && lids.get(phone) !== lid)) return
+    if (!entry) {
+      if (aliases.size >= 10000) {
+        const [oldLid, old] = aliases.entries().next().value
+        aliases.delete(oldLid)
+        lids.delete(old.phone)
+      }
+      if (!labels.has(phone) && labels.has(lid)) remember(labels, phone, labels.get(lid))
+      if (expirations.has(lid)) remember(expirations, phone, expirations.get(lid))
+      entry = { phone, reported: false }
+      aliases.set(lid, entry)
+      lids.set(phone, lid)
+    }
+    if (!entry.reported) entry.reported = onMapping({ kind: 'mapping', lid, pn: phone })
   }
   function address(value, alternative) {
     const jid = chatAddress(value)
     if (!jid) return
     alias(jid, chatAddress(alternative))
-    return aliases.get(jid) ?? jid
+    const lid = lids.get(jid) ?? jid
+    const entry = aliases.get(lid)
+    if (entry && !entry.reported) alias(lid, entry.phone)
+    return entry?.phone ?? jid
   }
 
   return {
     address,
     name: id => labels.get(id),
     disappearing: id => expirations.get(id) === true,
-    mapping: ({ lid, pn }) => alias(chatAddress(lid), chatAddress(pn)),
+    mapping: mapping => alias(chatAddress(mapping?.lid), chatAddress(mapping?.pn)),
     update(entries) {
       for (const chat of entries ?? []) {
-        const id = address(chat?.id ?? chat?.jid, chat?.phoneNumber ?? chat?.pnJid ?? chat?.lid)
+        const primary = chatAddress(chat?.id ?? chat?.jid)
+        if (!primary) continue
+        const alternative = primary.endsWith('@lid') ? chat?.phoneNumber ?? chat?.pnJid : chat?.lid ?? chat?.lidJid
+        const id = address(primary, alternative)
         if (!id) continue
         const title = shortName(chat.subject ?? chat.displayName ?? chat.name ?? chat.notify ?? chat.verifiedName)
         if (title) remember(labels, id, title)

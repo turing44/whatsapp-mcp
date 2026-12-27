@@ -7,6 +7,7 @@ import { lstat } from 'node:fs/promises'
 import { createServer } from 'node:https'
 import { createRequire } from 'node:module'
 import pg from 'pg'
+import { TOTP } from 'otpauth'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { createArchive } from '../src/production/archive.js'
@@ -114,12 +115,15 @@ try {
   const { context, page } = await mobile()
   stage = 'registro OAuth y activación desde el asistente'
   assert.equal((await context.request.post(resource, { data: {} })).status(), 401)
-  const registration = await context.request.post(origin + '/register', { data: {
-    redirect_uris: [redirect], token_endpoint_auth_method: 'none',
-    grant_types: ['authorization_code', 'refresh_token'], response_types: ['code']
-  } })
-  assert.equal(registration.status(), 201)
-  const { client_id } = await registration.json()
+  async function register() {
+    const registration = await context.request.post(origin + '/register', { data: {
+      redirect_uris: [redirect], token_endpoint_auth_method: 'none',
+      grant_types: ['authorization_code', 'refresh_token'], response_types: ['code']
+    } })
+    assert.equal(registration.status(), 201)
+    return (await registration.json()).client_id
+  }
+  const client_id = await register()
   const codeVerifier = randomBytes(32).toString('base64url')
   const oauthState = randomBytes(16).toString('base64url')
   const authorize = new URLSearchParams({
@@ -186,9 +190,10 @@ try {
   const firstGrant = { grant_type: 'authorization_code', code, code_verifier: codeVerifier, redirect_uri: redirect }
   const tokenResult = await exchange(firstGrant)
   assert.equal(tokenResult.status(), 200)
-  const { access_token, refresh_token } = await tokenResult.json()
+  const { access_token, refresh_token, scope } = await tokenResult.json()
   assert.equal(typeof access_token, 'string')
   assert.equal(typeof refresh_token, 'string')
+  assert.equal(scope, 'whatsapp.read offline_access')
   assert.equal((await exchange(firstGrant)).status(), 400)
 
   // Reutiliza el cliente local de Playwright para HTTPS con el certificado temporal.
@@ -229,6 +234,182 @@ try {
   assert.equal(refused.status(), 401)
   assert.equal((await exchange({ grant_type: 'refresh_token', refresh_token })).status(), 400)
   console.log('La consulta de solo lectura recupera el mensaje ficticio marcado como borrado. Revocar retira ambos permisos OAuth.')
+
+  async function beginGrant(browserPage, app, scope = 'whatsapp.read offline_access') {
+    const verifier = randomBytes(32).toString('base64url')
+    const parameters = new URLSearchParams({ client_id: app, redirect_uri: redirect, resource,
+      response_type: 'code', code_challenge_method: 'S256',
+      code_challenge: createHash('sha256').update(verifier).digest('base64url') })
+    if (scope !== null) parameters.set('scope', scope)
+    await browserPage.goto(origin + '/authorize?' + parameters)
+    return verifier
+  }
+  async function approveGrant(browserPage, verifier, selectedProfile) {
+    const button = browserPage.locator(`form[action="/approve"]:has(input[name="profile"][value="${selectedProfile}"])`)
+      .getByRole('button')
+    const [response] = await Promise.all([browserPage.waitForResponse(r => r.url() === origin + '/approve'), button.click()])
+    assert.equal(response.status(), 303)
+    return { grant_type: 'authorization_code', code: new URL(response.headers().location).searchParams.get('code'),
+      code_verifier: verifier, redirect_uri: redirect }
+  }
+  async function grant(browserPage, app, selectedProfile, scope) {
+    const verifier = await beginGrant(browserPage, app, scope)
+    const request = await approveGrant(browserPage, verifier, selectedProfile)
+    const response = await exchange({ ...request, client_id: app })
+    assert.equal(response.status(), 200)
+    return response.json()
+  }
+  const refresh = (tokens, app = client_id, scope) => exchange({
+    client_id: app, grant_type: 'refresh_token', refresh_token: tokens.refresh_token, ...(scope ? { scope } : {})
+  })
+  const revoke = (token, app = client_id) => context.request.post(origin + '/revoke', { form: { client_id: app, token } })
+  async function canRead(token) {
+    const response = await context.request.post(resource, {
+      headers: { Authorization: 'Bearer ' + token, Accept: 'application/json, text/event-stream' },
+      data: { jsonrpc: '2.0', method: 'tools/list', id: 1 }
+    })
+    assert.ok([200,401].includes(response.status()), await response.text())
+    return response.ok()
+  }
+
+  stage = 'alcances, caducidad y revocación OAuth'
+  for (const requested of ['whatsapp.read', null]) {
+    const readOnly = await grant(page, client_id, profile, requested)
+    assert.equal(readOnly.scope, 'whatsapp.read')
+    assert.ok(!Object.hasOwn(readOnly, 'refresh_token'))
+    assert.ok(await canRead(readOnly.access_token))
+  }
+  const persistent = await grant(page, client_id, profile)
+  const { rows: [deadline] } = await pool.query(`SELECT id, expires_at, extract(epoch FROM expires_at-granted_at)::int AS seconds
+    FROM wa_control.oauth_grants WHERE client_id=$1 AND profile=$2 AND revoked_at IS NULL`, [client_id, profile])
+  assert.equal(deadline.seconds, 30 * 86400)
+  assert.equal((await (await refresh(persistent, client_id, 'whatsapp.read whatsapp.write')).json()).error, 'invalid_scope')
+  const attempts = await Promise.all([refresh(persistent), refresh(persistent)])
+  assert.deepEqual(attempts.map(response => response.status()).sort(), [200,400])
+  const renewed = await attempts.find(response => response.ok()).json()
+  const { rows: [unchanged] } = await pool.query('SELECT expires_at FROM wa_control.oauth_grants WHERE id=$1', [deadline.id])
+  assert.deepEqual(unchanged.expires_at, deadline.expires_at)
+  await pool.query("UPDATE wa_control.oauth_grants SET expires_at=now()+interval '60 seconds' WHERE id=$1", [deadline.id])
+  const last = await (await refresh(renewed)).json()
+  assert.ok(last.expires_in > 0 && last.expires_in <= 60)
+  const [rotation, revoked] = await Promise.all([refresh(last), revoke(persistent.refresh_token)])
+  assert.equal(revoked.status(), 200)
+  for (const tokens of [persistent, renewed, last]) assert.equal(await canRead(tokens.access_token), false)
+  if (rotation.ok()) {
+    const raced = await rotation.json()
+    assert.equal(await canRead(raced.access_token), false)
+    assert.equal((await refresh(raced)).status(), 400)
+  } else assert.equal(rotation.status(), 400)
+  const expiring = await grant(page, client_id, profile)
+  await pool.query(`UPDATE wa_control.oauth_grants SET granted_at=now()-interval '31 days',expires_at=now()-interval '1 second'
+    WHERE client_id=$1 AND profile=$2 AND revoked_at IS NULL`, [client_id, profile])
+  assert.equal(await canRead(expiring.access_token), false)
+  assert.equal((await refresh(expiring)).status(), 400)
+
+  stage = 'cambio de contraseña y segundo factor'
+  const passwordGrant = await grant(page, client_id, profile)
+  await page.goto(origin + '/security')
+  await page.getByLabel('Contraseña actual').fill('Contraseña sintética 2')
+  await page.getByLabel('Nueva contraseña').fill('Contraseña sintética 3')
+  await page.getByRole('button', { name: 'Cambiar contraseña' }).click()
+  await page.getByRole('heading', { name: 'Seguridad de mi cuenta' }).waitFor()
+  assert.equal(await canRead(passwordGrant.access_token), false)
+  assert.equal((await refresh(passwordGrant)).status(), 400)
+  const mfaGrant = await grant(page, client_id, profile)
+  await page.goto(origin + '/security')
+  await page.getByRole('button', { name: 'Configurar el segundo factor' }).click()
+  const mfaSecret = await page.locator('main code').textContent()
+  await page.getByLabel('Código de seis cifras').fill(new TOTP({ secret: mfaSecret }).generate())
+  await page.getByRole('button', { name: 'Activar', exact: true }).click()
+  await page.getByRole('heading', { name: 'Segundo factor activado' }).waitFor()
+  assert.equal(await canRead(mfaGrant.access_token), false)
+  assert.equal((await refresh(mfaGrant)).status(), 400)
+
+  stage = 'dos titulares y autorizaciones del administrador'
+  const otherHolder = await mobile()
+  await otherHolder.page.goto(await identity.invite('invitado@example.test'))
+  await otherHolder.page.getByLabel('Crea una contraseña').fill('Contraseña sintética 4')
+  await otherHolder.page.getByRole('button', { name: 'Activar cuenta' }).click()
+  await otherHolder.page.getByLabel('Nombre de esta cuenta').fill('Segundo titular')
+  await otherHolder.page.getByLabel(/Soy titular/).check()
+  await otherHolder.page.getByRole('button', { name: 'Vincular WhatsApp' }).click()
+  await otherHolder.page.getByRole('img', { name: 'QR privado de vinculación de WhatsApp' }).waitFor()
+  const secondProfile = new URL(otherHolder.page.url()).searchParams.get('profile')
+  const secondProvider = fixtures.get(secondProfile)
+  await secondProvider.verifyOwner('447911123457@s.whatsapp.net')
+  secondProvider.onStatus({ state: 'connected' })
+  await otherHolder.page.getByRole('heading', { name: 'Mis cuentas' }).waitFor()
+  const [holderGrant, secondHolderGrant] = [
+    await grant(page, client_id, profile),
+    await grant(otherHolder.page, client_id, secondProfile)
+  ]
+  const otherApp = await register()
+  const adminFirst = await grant(administrator.page, client_id, profile)
+  const adminSecond = await grant(administrator.page, client_id, secondProfile)
+  const remainingApp = await grant(administrator.page, otherApp, profile)
+  await beginGrant(administrator.page, client_id)
+  const pendingApp = administrator.page.url()
+  const anotherSession = await mobile()
+  await beginGrant(anotherSession.page, client_id)
+  await anotherSession.page.getByRole('heading', { name: 'Iniciar sesión' }).waitFor()
+  await administrator.page.goto(origin + '/security')
+  const closeApp = administrator.page.locator(`form[action="/security/application"]:has(input[value="${client_id}"])`)
+  await closeApp.getByRole('button', { name: 'Cerrar esta aplicación' }).click()
+  await administrator.page.getByRole('status').filter({ hasText: 'Accesos de la aplicación revocados.' }).waitFor()
+  for (const tokens of [adminFirst, adminSecond]) {
+    assert.equal(await canRead(tokens.access_token), false)
+    assert.equal((await refresh(tokens)).status(), 400)
+  }
+  assert.equal((await administrator.page.goto(pendingApp)).status(), 403)
+  await anotherSession.page.getByLabel('Correo electrónico').fill('admin@example.test')
+  await anotherSession.page.getByLabel('Contraseña').fill('Contraseña sintética 1')
+  await anotherSession.page.getByRole('button', { name: 'Entrar', exact: true }).click()
+  await anotherSession.page.getByRole('heading', { name: 'Comprueba la conexión' }).waitFor()
+  assert.ok(await canRead(remainingApp.access_token))
+  assert.ok(await canRead(holderGrant.access_token))
+  assert.ok(await canRead(secondHolderGrant.access_token))
+
+  stage = 'cierre de emergencia por identidad'
+  const adminAgain = await grant(administrator.page, client_id, secondProfile)
+  const verifier = await beginGrant(administrator.page, otherApp)
+  const pendingCode = await approveGrant(administrator.page, verifier, secondProfile)
+  await beginGrant(anotherSession.page, otherApp)
+  const pendingTicket = anotherSession.page.url()
+  const anonymous = await mobile()
+  await beginGrant(anonymous.page, otherApp)
+  await anonymous.page.getByRole('heading', { name: 'Iniciar sesión' }).waitFor()
+  await administrator.page.goto(origin + '/security')
+  await administrator.page.getByLabel('Confirmo el cierre de todos mis accesos').check()
+  await administrator.page.getByRole('button', { name: 'Cerrar todos mis accesos' }).click()
+  await administrator.page.getByRole('heading', { name: 'Iniciar sesión' }).waitFor()
+  assert.equal((await anotherSession.page.goto(pendingTicket)).status(), 403)
+  await anotherSession.page.goto(origin + '/security')
+  await anotherSession.page.getByRole('heading', { name: 'Iniciar sesión' }).waitFor()
+  await anonymous.page.getByLabel('Correo electrónico').fill('admin@example.test')
+  await anonymous.page.getByLabel('Contraseña').fill('Contraseña sintética 1')
+  await anonymous.page.getByRole('button', { name: 'Entrar', exact: true }).click()
+  await anonymous.page.getByRole('heading', { name: 'Comprueba la conexión' }).waitFor()
+  assert.equal((await exchange({ ...pendingCode, client_id: otherApp })).status(), 400)
+  for (const [tokens, app] of [[remainingApp, otherApp], [adminAgain, client_id]]) {
+    assert.equal(await canRead(tokens.access_token), false)
+    assert.equal((await refresh(tokens, app)).status(), 400)
+  }
+  for (const tokens of [holderGrant, secondHolderGrant]) {
+    assert.ok(await canRead(tokens.access_token))
+    assert.equal((await refresh(tokens)).status(), 200)
+  }
+
+  stage = 'revinculación tras revocación'
+  await page.goto(origin)
+  await page.getByText('Privacidad y conexión', { exact: true }).click()
+  await page.getByRole('button', { name: 'Revocar accesos MCP', exact: true }).click()
+  await page.getByRole('heading', { name: 'Mis cuentas' }).waitFor()
+  await page.getByText('Privacidad y conexión', { exact: true }).click()
+  await page.getByLabel('Reemplazar la sesión y revocar permisos').check()
+  await page.getByRole('button', { name: 'Volver a vincular', exact: true }).click()
+  await page.getByRole('img', { name: 'QR privado de vinculación de WhatsApp' }).waitFor()
+  assert.equal(await canRead(holderGrant.access_token), false)
+  console.log('Los permisos y plazos se respetan. La recuperación de la cuenta y el cierre de emergencia retiran sus propios accesos.')
 } catch (error) {
   console.error('Falló la prueba móvil en la etapa «' + stage + '».')
   throw error

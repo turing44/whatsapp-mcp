@@ -1,33 +1,13 @@
 import express from 'express'
 import {rateLimit} from 'express-rate-limit'
 import {isIP} from 'node:net'
-import {createHmac} from 'node:crypto'
+import {coverageOf} from './receiver.js'
 import {StreamableHTTPServerTransport} from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import {oauth,audit} from './oauth.js'
 import {panel} from './panel.js'
 import {render} from './views.js'
 
-export function ingestHandler({pool,secret,archive}) {
-  return async(action,profile,data)=>{
-    if(action==='owner' && typeof data?.jid==='string' && /^\d+@(s\.whatsapp\.net|lid)$/.test(data.jid)) {
-      const pin=createHmac('sha256',secret).update('owner:'+data.jid).digest('hex')
-      const result=await pool.query(`UPDATE wa_control.links SET phone_hash=$2 WHERE profile=$1 AND enabled
-        AND (phone_hash IS NULL OR phone_hash=$2)`,[profile,pin])
-      if(result.rowCount===1) return
-    }
-    if(action==='connected') {
-      const result=await pool.query(`UPDATE wa_control.links SET linked=true, linked_at=coalesce(linked_at,now())
-        WHERE profile=$1 AND enabled AND phone_hash IS NOT NULL`,[profile])
-      if(result.rowCount===1) return
-    }
-    if(action==='ingest') {
-      const result=await pool.query(`SELECT 1 FROM wa_control.links l JOIN wa_identity.users u ON l.owner_id=u.id
-        WHERE profile=$1 AND enabled AND phone_hash IS NOT NULL AND u.disabled_at IS NULL`,[profile])
-      if(result.rowCount===1) return archive.ingest(profile,data)
-    }
-    throw Error('Evento no autorizado')
-  }
-}
+export {ingestHandler} from './receiver.js'
 
 export function productionApp(options) {
   const {pool,origin,identity,archive,callbacks=[]}=options
@@ -51,15 +31,19 @@ export function productionApp(options) {
   app.use(rateLimit({limit:300,windowMs:60000,legacyHeaders:false,standardHeaders:true}))
   app.use(['/link','/restart','/pair-code'],rateLimit({limit:12,windowMs:60000,legacyHeaders:false,standardHeaders:true}))
   app.get('/healthz',async(req,res)=>{
-    if(req.headers.host==='127.0.0.1:8787') await pool.query('SELECT 1 FROM wa_control.links LIMIT 1')
-    res.json({ok:true})
+    try {
+      await pool.query('SELECT generation FROM wa_control.links LIMIT 1')
+      res.json({ok:true})
+    } catch { res.status(503).json({ok:false}) }
   })
   app.use('/mcp',(req,res,next)=>req.headers.origin && !sources.includes(req.headers.origin)?res.sendStatus(403):next())
   const auth=oauth(app,options)
   app.post('/mcp',express.json({limit:'96kb',inflate:false}),async(req,res)=>{
     const {profile,actor}=req.auth.extra
     if(req.body?.method==='tools/call') await audit(pool,actor,profile,'consulta MCP')
-    const server=await archive.tools(profile)
+    const status=req.body?.method==='tools/call'
+      ? await options.bridge('status',profile).catch(()=>null) : null
+    const server=await archive.tools(profile,coverageOf(status))
     const transport=new StreamableHTTPServerTransport({sessionIdGenerator:undefined,enableJsonResponse:true})
     res.once('close',()=>server.close().catch(()=>{}))
     await server.connect(transport)

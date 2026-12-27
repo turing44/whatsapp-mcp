@@ -1,9 +1,10 @@
+import {coverageOf} from './receiver.js'
 import {randomBytes} from 'node:crypto'
 import express from 'express'
 import QRCode from 'qrcode'
 import {html} from './identity-views.js'
 import {audit,transaction} from './oauth.js'
-import {render,notice,consent,form,pairView} from './views.js'
+import {render,notice,noticeVersion,consent,form,pairView,confirmRestart} from './views.js'
 
 const panelUrl=t=>t?'/connect?ticket='+encodeURIComponent(t):'/'
 const pairUrl=(t,p)=>'/pair?'+new URLSearchParams({ticket:t,profile:p})
@@ -42,12 +43,23 @@ export function panel(app,{identity,pool,archive,origin,bridge},auth) {
   })
   router.get(['/','/connect'],async(req,res)=>{
     const {actor,csrf,make,ticket,pending}=req.ctx
+    const duration=pending?.params.scopes.includes('offline_access')
+      ?'La aplicación podrá renovar el acceso durante un máximo de 30 días desde tu autorización.'
+      :'El permiso durará hasta una hora y no se podrá renovar.'
     const target=pending?new URL(pending.params.redirectUri).host:''
     const {rows}=await pool.query(`SELECT l.*,u.email FROM wa_control.links l JOIN wa_identity.users u ON l.owner_id=u.id
       WHERE u.disabled_at IS NULL AND (l.owner_id=$1 OR ($2 AND l.linked)) ORDER BY (l.owner_id=$1) DESC,l.created_at`,[actor.id,actor.isAdmin])
     const cards=await Promise.all(rows.map(async l=>{
       const owned=actor.id===l.owner_id
-      const status=owned && l.enabled ? (await bridge('status',l.profile).catch(()=>({state:'offline'}))).state:null
+      const receiver=owned && l.enabled ? await bridge('status',l.profile).catch(()=>null):null
+      const {state:status,pending:queued,gap_since,last_archived_at,disconnected_at,recovered_at}=coverageOf(receiver)
+      const coverage=l.enabled && owned ? [
+        queued?'<p role="status">Pendientes de archivar: '+queued+'</p>':'',
+        gap_since?'<p class="error">Puede faltar historial desde '+html(gap_since)+'.</p>':'',
+        disconnected_at?'<p>Última interrupción desde '+html(disconnected_at)+
+          (recovered_at>disconnected_at?' hasta '+html(recovered_at):'')+'. Puede faltar historial.</p>':'',
+        last_archived_at?'<small>Última escritura confirmada · '+html(last_archived_at)+'</small>':''
+      ].join(''):''
       const controls=(path,body)=>make(path,l.profile,body)
       const grant=target && l.linked && l.enabled?
         controls('/approve',`<button>Autorizar lectura en ${html(target)}</button>`):''
@@ -56,8 +68,8 @@ export function panel(app,{identity,pool,archive,origin,bridge},auth) {
         ${controls('/withdraw','<button class="secondary">Revocar accesos MCP</button>')}</section>`
       return `<section class="card"><div class="row"><h2>${html(l.label)}</h2>
         <span class="status">${l.enabled?labels[status]??'Pendiente':'En pausa'}</span></div>
-        ${grant}
-        ${!l.enabled?controls('/resume','<button>Reanudar conexión</button>'):
+        ${coverage}${grant}
+        ${!l.enabled?controls('/resume',(l.consent_at?'':notice()+consent)+'<button>Reanudar conexión</button>'):
         (!l.linked || ['offline','qr','error','logged_out'].includes(status))?
           controls('/resume','<button>Vincular WhatsApp</button>'):''}
         <details><summary>Privacidad y conexión</summary>
@@ -66,7 +78,7 @@ export function panel(app,{identity,pool,archive,origin,bridge},auth) {
           <button class="secondary">Guardar plazo</button><small>Al reducir el plazo se eliminará el historial más antiguo en la siguiente limpieza.</small>`)}
           ${controls('/withdraw','<button class="secondary">Revocar accesos MCP</button>')}
           ${l.enabled?controls('/pause','<button class="secondary">Pausar y revocar accesos</button>'):''}
-          ${l.linked && l.enabled?controls('/restart','<label><input type="checkbox" required name="confirm" value="yes">Reemplazar la sesión y revocar permisos</label><button class="secondary">Volver a vincular</button>'):''}
+          ${l.linked && l.enabled?controls('/restart',confirmRestart+'<button class="secondary">Volver a vincular</button>'):''}
         </details></section>`
     }))
     const ownCount=rows.filter(l=>l.owner_id===actor.id).length
@@ -76,7 +88,7 @@ export function panel(app,{identity,pool,archive,origin,bridge},auth) {
     const events=await pool.query(`SELECT a.at,a.action,l.label FROM wa_control.audit a JOIN wa_control.links l USING(profile)
       WHERE l.owner_id=$1 AND a.action LIKE 'autorizar%' ORDER BY a.at DESC LIMIT 10`,[actor.id])
     res.send(render('Mis cuentas',`<section class="card"><small>${html(actor.email)}</small><h1>${target?'Conectar con '+html(target):'Mis cuentas'}</h1>
-      ${target?'<p>Autoriza una cuenta para que esta aplicación pueda leer su historial y futuros mensajes, incluidos los marcados como eliminados. No podrá enviar mensajes.</p>':
+      ${target?'<p>Autoriza una cuenta para que esta aplicación pueda leer su historial y futuros mensajes, incluidos los marcados como eliminados. No podrá enviar mensajes. '+duration+'</p>':
         '<code>'+html(origin)+'/mcp</code>'}</section>
       ${!ownCount?'<section class="card">'+pair+'</section>':''}
       ${cards.join('')}
@@ -99,15 +111,16 @@ export function panel(app,{identity,pool,archive,origin,bridge},auth) {
     const profile='p'+randomBytes(11).toString('hex')
     const {rowCount}=await transaction(pool,async db=>{
       await db.query('SELECT pg_advisory_xact_lock(hashtext($1))',[actor.id])
-      return db.query(`INSERT INTO wa_control.links(profile,owner_id,label)
-        SELECT $1,$2,$3 FROM wa_control.links WHERE owner_id=$2
+      const created=await db.query(`INSERT INTO wa_control.links(profile,owner_id,label,consent_at,notice_version)
+        SELECT $1,$2,$3,now(),$4 FROM wa_control.links WHERE owner_id=$2
         HAVING count(*) FILTER(WHERE NOT linked)<5 AND count(*)<50
-        ON CONFLICT DO NOTHING`,[profile,actor.id,label])
+        ON CONFLICT DO NOTHING`,[profile,actor.id,label,noticeVersion])
+      if(created.rowCount) await audit(db,actor.id,profile,'aceptar archivo')
+      return created
     })
     if(!rowCount) return fail(res,'Ese nombre ya existe o hay demasiadas cuentas. Reanuda una vinculación pendiente desde el panel.')
     await archive.provision(profile,'Europe/Dublin')
-    await audit(pool,actor.id,profile,'aceptar archivo')
-    await bridge('start',profile)
+    await bridge('start',profile,{generation:0})
     res.redirect(303,pairUrl(ticket,profile))
   })
   router.use(async(req,res,next)=>{
@@ -122,13 +135,17 @@ export function panel(app,{identity,pool,archive,origin,bridge},auth) {
   })
   router.post('/approve',async(req,res)=>{
     const {actor,link,ticket}=req.ctx
-    const url=await auth.authorize(req,actor,link.profile,ticket)
-    res.redirect(303,url)
+    try { res.redirect(303,await auth.authorize(req,actor,link.profile,ticket)) }
+    catch(error) {
+      if(error.errorCode==='invalid_grant') return fail(res,'Permiso caducado o revocado. Vuelve a conectar desde tu aplicación.',403)
+      throw error
+    }
   })
   router.get('/pair',async(req,res)=>{
     const {ticket,make,link:l}=req.ctx
     if(!l.enabled) return res.redirect(303,panelUrl(ticket))
-    const status=await bridge('status',l.profile)
+    const active=await bridge('status',l.profile)
+    const status=active.generation===l.generation?active:{state:'offline'}
     const {qr}=status
     const state=status.state==='disconnected' && status.reason?'error':status.state
     if(state==='connected') {
@@ -136,8 +153,8 @@ export function panel(app,{identity,pool,archive,origin,bridge},auth) {
       return res.redirect(303,panelUrl(ticket))
     }
     const pair=codes.get(l.profile)
-    const code=pair?.expires>Date.now() && state==='qr'?pair.code:null
-    res.send(pairView({name:l.label,state,qr:qr&&!code?await QRCode.toDataURL(qr,{width:440,margin:3}):null,
+    const code=pair?.generation===l.generation && pair.expires>Date.now() && state==='qr'?pair.code:null
+    res.send(pairView({name:l.label,state,linked:l.linked,qr:qr&&!code?await QRCode.toDataURL(qr,{width:440,margin:3}):null,
       code,formFor:(a,b)=>make(a,l.profile,b),back:panelUrl(ticket)}))
   })
   router.post('/pair-code',async(req,res)=>{
@@ -146,8 +163,8 @@ export function panel(app,{identity,pool,archive,origin,bridge},auth) {
     const phone=req.body.phone.replace(/[\s()-]/g,'')
     if(!/^\+?[1-9]\d{6,14}$/.test(phone)) return fail(res,'Incluye el prefijo internacional.')
     try {
-      const {code}=await bridge('code',l.profile,{phone})
-      const entry={code,expires:Date.now()+90000}
+      const {code}=await bridge('code',l.profile,{phone,generation:l.generation})
+      const entry={code,generation:l.generation,expires:Date.now()+90000}
       codes.set(l.profile,entry)
       setTimeout(()=>{if(codes.get(l.profile)===entry) codes.delete(l.profile)},90000).unref()
     } catch { return fail(res,'No se ha podido generar el código. Espera un minuto y vuelve a intentarlo con un QR activo.') }
@@ -160,19 +177,42 @@ export function panel(app,{identity,pool,archive,origin,bridge},auth) {
       const days=Number(req.body.days)
       if(!Number.isInteger(days)||days<1||days>3650) return fail(res,'Indica entre 1 y 3650 días.')
       await archive.setRetention(l.profile,days)
-      await pool.query('UPDATE wa_control.links SET retention=$2 WHERE profile=$1',[l.profile,days])
+      await audit(pool,actor.id,l.profile,action)
     } else {
-      if(action==='restart' && l.linked && req.body.confirm!=='yes') return fail(res,'Confirma el cambio de sesión desde el panel.')
-      await pool.query(`UPDATE wa_control.links SET revision=revision+CASE WHEN $2='resume' THEN 0 ELSE 1 END,
-        enabled=CASE WHEN $2='withdraw' THEN enabled ELSE $2<>'pause' END,
-        linked=CASE WHEN $2='restart' THEN false ELSE linked END WHERE profile=$1`,[l.profile,action])
-      if(action==='pause') await bridge('stop',l.profile)
+      const confirmed=req.body.confirm==='yes'
+      if(action==='restart' && l.linked && !confirmed) return fail(res,'Confirma el cambio de sesión desde el panel.')
+      const accept=!l.consent_at && action==='resume' && req.body.consent==='yes'
+      if(!l.consent_at && ['resume','restart'].includes(action) && !accept)
+        return fail(res,'Para reanudar, revisa y acepta las condiciones.')
+      const updated=await transaction(pool,async db=>{
+        const {rows:[result]}=await db.query(`UPDATE wa_control.links SET
+          revision=revision+CASE WHEN $2='resume' THEN 0 ELSE 1 END,
+          enabled=CASE WHEN $2='withdraw' THEN enabled ELSE $2<>'pause' END,
+          linked=CASE WHEN $2='restart' THEN false ELSE linked END,
+          generation=generation+CASE WHEN $2='restart' THEN 1 ELSE 0 END,
+          receiver_id=CASE WHEN $2 IN ('restart','pause') THEN NULL ELSE receiver_id END,
+          receiver_verified=CASE WHEN $2 IN ('restart','pause') THEN false ELSE receiver_verified END,
+          consent_at=CASE WHEN $5 THEN coalesce(consent_at,now()) ELSE consent_at END,
+          notice_version=CASE WHEN $5 THEN $6 ELSE notice_version END
+          WHERE profile=$1 AND generation=$3 AND ($2<>'restart' OR NOT linked OR $4)
+          AND ($2<>'pause' OR receiver_id IS NOT DISTINCT FROM $7)
+          AND ($2 NOT IN ('resume','restart') OR NOT EXISTS
+            (SELECT 1 FROM wa.archive_info($1) a WHERE a.active=false))
+          RETURNING generation`,[l.profile,action,l.generation,confirmed,accept,noticeVersion,l.receiver_id])
+        if(result) {
+          if(accept) await audit(db,actor.id,l.profile,'aceptar archivo')
+          await audit(db,actor.id,l.profile,action)
+        }
+        return result
+      })
+      if(!updated) return fail(res,'La sesión ha cambiado. Recarga el panel.',409)
+      if(['pause','restart'].includes(action)) codes.delete(l.profile)
+      if(action==='pause' && l.receiver_id) await bridge('stop',l.profile,{receiver:l.receiver_id})
       if(['resume','restart'].includes(action)) {
         await archive.provision(l.profile,'Europe/Dublin')
-        await bridge(action==='restart'?'reset':'start',l.profile)
+        await bridge(action==='restart'?'reset':'start',l.profile,updated)
       }
     }
-    await audit(pool,actor.id,l.profile,action)
     res.redirect(303,['resume','restart'].includes(action)?pairUrl(ticket,l.profile):panelUrl(ticket))
   })
   const paths=new Set(['/','/connect','/pair','/pair-code','/invite-user','/link','/approve','/pause','/withdraw','/resume','/restart','/retention'])

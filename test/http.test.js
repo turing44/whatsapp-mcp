@@ -119,7 +119,8 @@ for (const [platform,redirect_uri] of Object.entries(redirects)) {
     assert.equal((await exchange({...data,resource:'https://invalid.example/mcp'})).status,400)
     const tokens=await exchange(data)
     assert.equal(tokens.status,200)
-    const {access_token,refresh_token}=await tokens.json()
+    const {access_token,refresh_token,scope}=await tokens.json()
+    assert.equal(scope,'whatsapp.read offline_access')
     assert.equal((await exchange(data)).status,400)
     const c=new Client({name:'prueba-http',version:'1'})
     await c.connect(new StreamableHTTPClientTransport(new URL(base+'/mcp'),{
@@ -132,18 +133,67 @@ for (const [platform,redirect_uri] of Object.entries(redirects)) {
     }})
     assert.match(reply.content[0].text,/09:30/)
     const refresh={grant_type:'refresh_token',refresh_token}
-    const renewed=await exchange(refresh)
-    assert.equal(renewed.status,200)
+    const attempts=await Promise.all([exchange(refresh),exchange(refresh)])
+    assert.deepEqual(attempts.map(response=>response.status).sort(),[200,400])
+    const renewed=attempts.find(response=>response.ok)
     const next=await renewed.json()
     assert.notEqual(next.access_token,access_token)
     assert.equal((await exchange(refresh)).status,400)
-    store.revoke()
+    const revoke=await get('/revoke',{method:'POST',body:new URLSearchParams({
+      client_id,...(client_secret?{client_secret}:{}),token:refresh_token
+    })})
+    assert.equal(revoke.status,200)
     for (const token of [access_token,next.access_token]) {
       assert.equal((await get('/mcp',{headers:{Authorization:'Bearer '+token}})).status,401)
     }
     assert.equal((await exchange({...refresh,refresh_token:next.refresh_token})).status,400)
   })
 }
+
+test('OAuth heredado conserva el alcance y la fecha inicial de caducidad',async t=>{
+  const {store,get,register}=await start(t)
+  t.mock.timers.enable({apis:['Date'],now:new Date()})
+  const redirect_uri=redirects.chatgpt
+  const {client_id}=await (await register(redirect_uri)).json()
+  const code_verifier=randomBytes(32).toString('base64url')
+  const code_challenge=createHash('sha256').update(code_verifier).digest('base64url')
+  const exchange=body=>get('/token',{method:'POST',body:new URLSearchParams({client_id,resource,...body})})
+  async function connect(scope,consentText) {
+    const params=new URLSearchParams({client_id,redirect_uri,resource,response_type:'code',
+      code_challenge_method:'S256',code_challenge,...(scope?{scope}:{})})
+    const pending=await get('/authorize?'+params)
+    assert.equal(pending.status,200)
+    const html=await pending.text()
+    assert.match(html,consentText)
+    const ticket=html.match(/name="ticket" value="([^"]+)"/)[1]
+    const cookie=pending.headers.get('set-cookie').split(';')[0]
+    const approved=await get('/approve',{method:'POST',headers:{origin,cookie},
+      body:new URLSearchParams({ticket,pass:store.issue('chatgpt')})})
+    assert.equal(approved.status,303)
+    const code=new URL(approved.headers.get('location')).searchParams.get('code')
+    const tokens=await exchange({grant_type:'authorization_code',code,code_verifier,redirect_uri})
+    assert.equal(tokens.status,200)
+    return tokens.json()
+  }
+  const readOnly=await connect(undefined,/sin renovación/)
+  assert.equal(readOnly.scope,'whatsapp.read')
+  assert.equal(readOnly.expires_in,3600)
+  assert.ok(!Object.hasOwn(readOnly,'refresh_token'))
+  assert.equal((await get('/mcp',{headers:{authorization:'Bearer '+readOnly.access_token}})).status,405)
+  const persistent=await connect('whatsapp.read offline_access',/30 días/)
+  assert.equal((await get('/mcp',{headers:{authorization:'Bearer '+readOnly.access_token}})).status,401)
+  const refresh={grant_type:'refresh_token',refresh_token:persistent.refresh_token}
+  const invalid=await exchange({...refresh,scope:'whatsapp.read whatsapp.write'})
+  assert.equal((await invalid.json()).error,'invalid_scope')
+  t.mock.timers.tick((30*86400-1800)*1000)
+  const last=await exchange(refresh)
+  assert.equal(last.status,200)
+  const renewed=await last.json()
+  assert.equal(renewed.expires_in,1800)
+  t.mock.timers.tick(1800*1000)
+  assert.equal((await exchange({...refresh,refresh_token:renewed.refresh_token})).status,400)
+  assert.equal((await get('/mcp',{headers:{authorization:'Bearer '+renewed.access_token}})).status,401)
+})
 
 test('Un archivo vinculado rechaza otro número incluso tras reconectar',()=>{
   const db=openArchive()

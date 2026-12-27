@@ -9,6 +9,7 @@ import {
 import {
     enrollmentView, html, inviteView, loginView, mfaView, recoveryView, securityView,
 } from './identity-views.js'
+import { audit, revokeIdentityGrants, transaction } from './oauth.js'
 
 const browserCookies = {
     session: '__Host-wa-user',
@@ -41,26 +42,6 @@ function normalizeEmail(value) {
     const email = typeof value === 'string' ? value.trim().toLowerCase() : ''
     return email.length <= 254 && /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9.-]+\.[a-z0-9-]+$/.test(email)
         ? email : null
-}
-
-async function transaction(pool, operation) {
-    const client = await pool.connect()
-    let discard = false
-    try {
-        await client.query('BEGIN')
-        const result = await operation(client)
-        await client.query('COMMIT')
-        return result
-    } catch (error) {
-        try {
-            await client.query('ROLLBACK')
-        } catch {
-            discard = true
-        }
-        throw error
-    } finally {
-        client.release(discard)
-    }
 }
 
 export function createIdentity({ pool, origin, secret, googleClientId, googleClientSecret, render }) {
@@ -152,10 +133,10 @@ export function createIdentity({ pool, origin, secret, googleClientId, googleCli
         return value ? crypto.digest('session', value) : null
     }
 
-    async function session(req) {
+    async function session(req, db = pool) {
         const key = sessionKey(req)
         if (!key) return null
-        const { rows } = await pool.query(`
+        const { rows } = await db.query(`
             SELECT u.id, u.email, u.is_admin AS "isAdmin", u.password_hash,
                 u.google_subject, u.totp_secret, s.created_at
             FROM wa_identity.sessions s JOIN wa_identity.users u ON u.id=s.user_id
@@ -164,8 +145,8 @@ export function createIdentity({ pool, origin, secret, googleClientId, googleCli
         return rows[0] ?? null
     }
 
-    async function user(req) {
-        const active = await session(req)
+    async function user(req, db = pool) {
+        const active = await session(req, db)
         return active ? { id: active.id, email: active.email, isAdmin: active.isAdmin } : null
     }
 
@@ -236,9 +217,13 @@ export function createIdentity({ pool, origin, secret, googleClientId, googleCli
         return value
     }
 
-    function finishSession(res, value, next) {
+    function setSession(res, value) {
         res.cookie(browserCookies.session, value, { ...cookies, maxAge: sessionAge })
         for (const key of ['invite', 'next', 'challenge']) res.clearCookie(browserCookies[key], cookies)
+    }
+
+    function finishSession(res, value, next) {
+        setSession(res, value)
         return res.redirect(303, safeNext(next))
     }
 
@@ -369,6 +354,12 @@ export function createIdentity({ pool, origin, secret, googleClientId, googleCli
         const result = await transaction(pool, async client => {
             const account = await lockUser(client, pending.user_id)
             if (!account?.totp_secret) return null
+            // lockUser serializa la validación con otras sesiones y los cierres de emergencia.
+            const challenge = await client.query(`
+                SELECT 1 FROM wa_identity.mfa_challenges
+                WHERE token=$1 AND csrf_binding=$2 AND user_id=$3 AND expires_at>clock_timestamp()
+            `, [key, binding, account.id])
+            if (!challenge.rowCount) return null
             const input = req.body?.code
             const step = totpStep(crypto.open('totp:' + account.id, account.totp_secret), input)
             if (step !== null && (account.totp_last_step === null || step > Number(account.totp_last_step))) {
@@ -381,10 +372,7 @@ export function createIdentity({ pool, origin, secret, googleClientId, googleCli
             } else {
                 return null
             }
-            const { rowCount } = await client.query(`
-                DELETE FROM wa_identity.mfa_challenges WHERE token=$1 AND csrf_binding=$2 AND expires_at>now()
-            `, [key, binding])
-            if (!rowCount) throw new Error('El segundo factor ya se había validado.')
+            await client.query('DELETE FROM wa_identity.mfa_challenges WHERE token=$1', [key])
             return issueSession(client, req, account.id)
         })
         if (!result) return page(res, 'Segundo factor', mfaView(csrf(req, res), 'El código no es válido o ya se ha utilizado.'), 401)
@@ -417,12 +405,23 @@ export function createIdentity({ pool, origin, secret, googleClientId, googleCli
             }
             accountId = active.id
         }
-        await pool.query(`
+        const saveFlow = db => db.query(`
             INSERT INTO wa_identity.google_flows
                 (token,csrf_binding,next_path,pkce,nonce,invite_token,link_user_id,expires_at)
             VALUES ($1,$2,$3,$4,$5,$6,$7,now()+interval '10 minutes')
         `, [crypto.digest('google', state), crypto.digest('csrf', csrf(req, res)), next,
             crypto.seal('google-pkce', verifier), nonce, invitation, accountId])
+        if (accountId) {
+            const saved = await transaction(pool, async client => {
+                const locked = await lockUser(client, accountId)
+                if (!locked || locked.google_subject || !await holdsRecentSession(client, req, accountId)) return false
+                await saveFlow(client)
+                return true
+            })
+            if (!saved) return errorPage(res, 403, 'Vuelve a iniciar sesión antes de vincular Google.')
+        } else {
+            await saveFlow(pool)
+        }
         const location = new URL(google.generateAuthUrl({
             scope: ['openid', 'email'],
             prompt: 'select_account',
@@ -491,6 +490,32 @@ export function createIdentity({ pool, origin, secret, googleClientId, googleCli
         return afterCredential(req, res, account.rows[0].id, locked => locked.google_subject === claims.sub, pending.next_path)
     })
 
+    async function connectedApps(db, id) {
+        const { rows } = await db.query(`
+            SELECT client_id, min(redirect_uri) AS redirect_uri FROM (
+                SELECT g.client_id,g.redirect_uri FROM wa_control.oauth_grants g
+                JOIN wa_control.links l ON l.profile=g.profile
+                JOIN wa_identity.users owner ON owner.id=l.owner_id
+                WHERE g.actor=$1 AND g.revoked_at IS NULL AND g.expires_at>now() AND l.revision=g.revision
+                    AND l.enabled AND l.linked AND l.consent_at IS NOT NULL AND owner.disabled_at IS NULL
+                UNION ALL
+                SELECT payload->>'clientId',payload->'params'->>'redirectUri' FROM wa_control.oauth
+                WHERE ticket_actor=$1 AND expires>now()
+            ) connections GROUP BY client_id ORDER BY min(redirect_uri),client_id
+        `, [id])
+        return rows.map(({ client_id, redirect_uri }) => {
+            const target = new URL(redirect_uri)
+            return { id: client_id, callback: target.host + target.pathname }
+        })
+    }
+
+    async function closeIdentity(db, id) {
+        await db.query('DELETE FROM wa_identity.sessions WHERE user_id=$1', [id])
+        await db.query('DELETE FROM wa_identity.mfa_challenges WHERE user_id=$1', [id])
+        await db.query('DELETE FROM wa_identity.google_flows WHERE link_user_id=$1', [id])
+        await revokeIdentityGrants(db, id)
+    }
+
     async function showSecurity(req, res, active, message, status = 200) {
         if (!active) return res.redirect(303, '/login?next=%2Fsecurity')
         return page(res, 'Seguridad de mi cuenta', securityView({
@@ -501,11 +526,50 @@ export function createIdentity({ pool, origin, secret, googleClientId, googleCli
             googleLinked: Boolean(active.google_subject),
             secondFactor: Boolean(active.totp_secret),
             recent: recent(active),
+            apps: await connectedApps(pool, active.id),
+            appClosed: req.query.revocada === 'yes',
             message,
         }), status)
     }
 
     router.get('/security', async (req, res) => showSecurity(req, res, await session(req)))
+    post('/security/emergency', async (req, res) => {
+        const active = await session(req)
+        if (!active) return errorPage(res, 403, 'Vuelve a iniciar sesión para cerrar tus accesos.')
+        if (req.body?.confirm !== 'yes') {
+            return showSecurity(req, res, active, 'Confirma que quieres cerrar todas tus sesiones y aplicaciones.', 400)
+        }
+        const closed = await transaction(pool, async client => {
+            if (!await lockUser(client, active.id) || (await session(req, client))?.id !== active.id) return false
+            await closeIdentity(client, active.id)
+            await audit(client, active.id, null, 'cierre de emergencia')
+            return true
+        })
+        if (!closed) return errorPage(res, 403, 'Vuelve a iniciar sesión para cerrar tus accesos.')
+        for (const name of Object.values(browserCookies)) res.clearCookie(name, cookies)
+        res.clearCookie('__Host-wa-auth', cookies)
+        return res.redirect(303, '/login')
+    })
+
+    post('/security/application', async (req, res) => {
+        const active = await session(req)
+        if (!active) return errorPage(res, 403, 'Vuelve a iniciar sesión para cerrar tus accesos.')
+        const clientId = req.body?.client_id
+        if (typeof clientId !== 'string' || !/^[a-f0-9-]{36}$/.test(clientId)) {
+            return showSecurity(req, res, active, 'La aplicación no está disponible.', 400)
+        }
+        const closed = await transaction(pool, async client => {
+            if (!await lockUser(client, active.id) || (await session(req, client))?.id !== active.id) return false
+            const apps = await connectedApps(client, active.id)
+            if (!apps.some(app => app.id === clientId)) return false
+            await revokeIdentityGrants(client, active.id, clientId)
+            await audit(client, active.id, null, 'revocar aplicación MCP')
+            return true
+        })
+        if (!closed) return showSecurity(req, res, await session(req), 'La aplicación no está disponible.', 403)
+        return res.redirect(303, '/security?revocada=yes')
+    })
+
     post('/security/password', async (req, res) => {
         const active = await session(req)
         if (!recent(active)) return errorPage(res, 403, 'Vuelve a iniciar sesión antes de cambiar la contraseña.')
@@ -522,8 +586,7 @@ export function createIdentity({ pool, origin, secret, googleClientId, googleCli
             if (!locked || locked.password_hash !== active.password_hash ||
                 !await holdsRecentSession(client, req, active.id)) return null
             await client.query('UPDATE wa_identity.users SET password_hash=$1 WHERE id=$2', [password, active.id])
-            await client.query('DELETE FROM wa_identity.sessions WHERE user_id=$1', [active.id])
-            await client.query('DELETE FROM wa_identity.mfa_challenges WHERE user_id=$1', [active.id])
+            await closeIdentity(client, active.id)
             return issueSession(client, req, active.id)
         })
         if (!result) return errorPage(res, 409, 'La contraseña ya cambió. Vuelve a iniciar sesión.')
@@ -578,9 +641,7 @@ export function createIdentity({ pool, origin, secret, googleClientId, googleCli
             await client.query(`
                 UPDATE wa_identity.users SET totp_secret=$1,totp_last_step=$2 WHERE id=$3
             `, [encrypted, step, active.id])
-            await client.query('DELETE FROM wa_identity.mfa_enrollments WHERE session_token=$1', [key])
-            await client.query('DELETE FROM wa_identity.sessions WHERE user_id=$1 AND token<>$2', [active.id, key])
-            await client.query('DELETE FROM wa_identity.mfa_challenges WHERE user_id=$1', [active.id])
+            await closeIdentity(client, active.id)
             const codes = []
             for (let i = 0; i < 8; i++) {
                 const raw = randomBytes(8).toString('hex')
@@ -589,10 +650,11 @@ export function createIdentity({ pool, origin, secret, googleClientId, googleCli
                     [active.id, crypto.digest('recovery:' + active.id, code)])
                 codes.push(code)
             }
-            return { codes }
+            return { codes, session: await issueSession(client, req, active.id) }
         })
         if (!response) return errorPage(res, 403, 'La configuración ha caducado. Iníciala de nuevo desde Seguridad.')
         if (response.invalid) return showEnrollment(req, res, active, response.invalid, 'El código no coincide.', 400)
+        setSession(res, response.session)
         return page(res, 'Segundo factor activado', recoveryView(response.codes))
     })
 
@@ -604,6 +666,9 @@ export function createIdentity({ pool, origin, secret, googleClientId, googleCli
             DELETE FROM wa_identity.mfa_challenges WHERE expires_at<=now();
             DELETE FROM wa_identity.mfa_enrollments WHERE expires_at<=now();
             DELETE FROM wa_identity.rate_limits WHERE period<now()-interval '30 minutes';
+            DELETE FROM wa_control.oauth_grants
+                WHERE coalesce(revoked_at, expires_at)<now()-interval '90 days';
+            DELETE FROM wa_control.oauth_client_revocations WHERE revoked_at<now()-interval '1 day';
         `)
     }
 

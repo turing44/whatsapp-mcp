@@ -60,7 +60,7 @@ export function mfaView(csrf, error) {
             button('Confirmar')) + '</section>'
 }
 
-export function securityView({ csrf, email, passwordSet, googleEnabled, googleLinked, secondFactor, recent, message }) {
+export function securityView({ csrf, email, passwordSet, googleEnabled, googleLinked, secondFactor, recent, apps, appClosed, message }) {
     return '<section class="card"><h1>Seguridad de mi cuenta</h1><p>' + html(email) + '</p>' +
         notice(message) +
         '<h2>Segundo factor</h2>' +
@@ -72,6 +72,15 @@ export function securityView({ csrf, email, passwordSet, googleEnabled, googleLi
             '<p>Vuelve a iniciar sesión para cambiar la configuración de seguridad.</p>') +
         (googleEnabled ? '<h2>Google</h2>' + (googleLinked ? '<p>Tu cuenta está vinculada.</p>' :
             (recent ? form('/auth/google/start', csrf, hidden('mode', 'link') + button('Vincular cuenta de Google')) : '<p>Vuelve a iniciar sesión para vincular tu cuenta de Google.</p>')) : '') +
+        '<h2>Aplicaciones MCP</h2>' +
+        (appClosed ? '<p role="status">Accesos de la aplicación revocados.</p>' : '') +
+        (apps.length ? apps.map(app =>
+            form('/security/application', csrf, '<p><code>' + html(app.callback) +
+                '</code> · ' + html(app.id.slice(0, 8)) + '</p>' + hidden('client_id', app.id) + button('Cerrar esta aplicación'))
+        ).join('') : '<p>No tienes aplicaciones conectadas ni solicitudes activas.</p>') +
+        '<h2>Cierre de emergencia</h2><p>Cierra tus sesiones web y revoca tus accesos MCP y autorizaciones pendientes en todos los perfiles.</p>' +
+        form('/security/emergency', csrf, field('Confirmo el cierre de todos mis accesos',
+            '<input required name="confirm" type="checkbox" value="yes">') + button('Cerrar todos mis accesos')) +
         form('/logout', csrf, button('Cerrar sesión')) + '<p><a href="/">Volver</a></p></section>'
 }
 

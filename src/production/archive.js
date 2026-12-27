@@ -2,6 +2,7 @@ import { createHmac } from 'node:crypto'
 import pg from 'pg'
 import { check } from '../archive.js'
 import { createArchiveTools } from './archive-tools.js'
+import { createCrypto, equalToken } from './identity-crypto.js'
 
 const { Pool } = pg
 
@@ -16,12 +17,15 @@ function isIdentifier(value) {
 export function createArchive(pool, secret) {
   check(typeof secret === 'string' && secret.length >= 32, 'Falta una clave segura para el archivo.')
   const connections = new Map()
+  const addressCrypto = createCrypto(secret)
   const mac = (...parts) => createHmac('sha256', secret).update(JSON.stringify(parts)).digest('base64url')
   const password = (profile, purpose) => mac('database', profile, purpose)
+  const chatAlias = (profile, jid) => 'chat-' + mac('chat', profile, jid).toLowerCase().replaceAll('_', '-')
+  const addressPurpose = profile => 'archive-contact-address:' + profile
 
-  async function accountInfo(profile) {
+  async function accountInfo(profile, db = pool) {
     validateProfile(profile)
-    const { rows } = await pool.query('SELECT * FROM wa.archive_info($1)', [profile])
+    const { rows } = await db.query('SELECT * FROM wa.archive_info($1)', [profile])
     check(rows[0]?.active, 'Perfil no disponible.')
     return rows[0]
   }
@@ -59,7 +63,18 @@ export function createArchive(pool, secret) {
       return rows[0].id
     },
 
-    async ingest(profile, event) {
+    async ingest(profile, event, db = pool) {
+      if (event?.kind === 'mapping') {
+        check(typeof event.lid === 'string' && /^\d{1,60}@lid$/.test(event.lid) &&
+          typeof event.pn === 'string' && /^\d{1,60}@s\.whatsapp\.net$/.test(event.pn), 'Equivalencia inválida.')
+        const { id } = await accountInfo(profile, db)
+        const { rows } = await accountPool(profile, id, 'receive').query(
+          'SELECT wa.archive_map_contact($1,$2,$3,$4) AS inserted', [
+            chatAlias(profile,event.lid), chatAlias(profile,event.pn),
+            addressCrypto.seal(addressPurpose(profile),event.lid), addressCrypto.seal(addressPurpose(profile),event.pn)
+          ])
+        return rows[0].inserted
+      }
       check(event?.kind === 'message' || event?.kind === 'delete', 'Evento inválido.')
       check(isIdentifier(event.chatId) && isIdentifier(event.id), 'Identificador de WhatsApp inválido.')
       const deleted = event.kind === 'delete'
@@ -69,23 +84,49 @@ export function createArchive(pool, secret) {
       check(deleted || event.sender === null || isIdentifier(event.sender), 'Autor inválido.')
       if (!deleted && !event.text.trim()) return false
 
-      const { id } = await accountInfo(profile)
-      const alias = 'chat-' + mac('chat', profile, event.chatId).toLowerCase().replaceAll('_', '-')
-      const author = event.sender == null
-        ? 'Yo'
-        : 'Contacto-' + mac('sender', profile, event.chatId, event.sender).slice(0, 10)
+      const { id } = await accountInfo(profile, db)
+      const alias = chatAlias(profile, event.chatId)
+      const sender = deleted || event.sender == null ? null : chatAlias(profile, event.sender)
       const displayName = typeof event.chatName === 'string' ? event.chatName.replaceAll('\0', '').slice(0, 180).trim() : null
       const body = deleted ? '' : event.text.replaceAll('\0', '\uFFFD')
-      const messageKey = mac('message', profile, event.chatId, event.id)
-      const values = [alias, displayName, event.isGroup === true, messageKey, new Date(seconds * 1000), author, body, deleted]
-      const { rows } = await accountPool(profile, id, 'receive').query(
-        'SELECT wa.archive_ingest($1,$2,$3,$4,$5,$6,$7,$8) AS inserted', values)
-      return rows[0].inserted
+      const messageKey = mac('message-id', profile, event.id)
+      const values = [alias, displayName, event.isGroup === true, messageKey, new Date(seconds * 1000), sender, body, deleted]
+      const connection = await accountPool(profile, id, 'receive').connect()
+      try {
+        await connection.query('BEGIN')
+        let addresses = [event.chatId]
+        if (event.isGroup !== true) {
+          const { rows } = await connection.query('SELECT wa.archive_contact_addresses($1) AS addresses', [alias])
+          if (rows[0].addresses)
+            addresses = rows[0].addresses.map(value => addressCrypto.open(addressPurpose(profile),value))
+        }
+        const legacyKeys = addresses.map(address => mac('message', profile, address, event.id))
+        const { rows } = await connection.query(
+          'SELECT wa.archive_ingest($1,$2,$3,$4,$5,$6,$7,$8,$9) AS inserted', [...values, legacyKeys])
+        await connection.query('COMMIT')
+        return rows[0].inserted
+      } catch (error) {
+        await connection.query('ROLLBACK').catch(() => {})
+        throw error
+      } finally {
+        connection.release()
+      }
     },
 
-    async tools(profile) {
+    async tools(profile, coverage) {
       const { id } = await accountInfo(profile)
-      return createArchiveTools(accountPool(profile, id, 'read'))
+      const sign = data => mac('archive-cursor', profile, data)
+      return createArchiveTools(accountPool(profile, id, 'read'), coverage, {
+        encode: data => {
+          const payload = Buffer.from(JSON.stringify(data)).toString('base64url')
+          return payload + '.' + sign(payload)
+        },
+        decode: cursor => {
+          const [payload, signature] = cursor.split('.')
+          check(equalToken(sign(payload), signature), 'Cursor inválido.')
+          return JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'))
+        }
+      })
     },
 
     async setRetention(profile, days) {

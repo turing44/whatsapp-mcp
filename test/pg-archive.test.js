@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
-import { randomBytes } from 'node:crypto'
+import { readdir, readFile } from 'node:fs/promises'
+import { createHmac, randomBytes } from 'node:crypto'
 import pg from 'pg'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
@@ -14,12 +14,14 @@ test('Archivo PostgreSQL con roles de cuenta, borrado, caducidad y las seis herr
   const admin = new pg.Pool({ database: 'postgres', user: 'postgres', max: 1 })
   t.after(() => admin.end())
   await admin.query("CREATE ROLE wa_app LOGIN PASSWORD 'temporary-test-app'")
-  for (const migration of ['001_archive.sql', '002_archive.sql']) {
-    await admin.query(await readFile(new URL('../db/postgres/' + migration, import.meta.url), 'utf8'))
+  const migrations = new URL('../db/postgres/', import.meta.url)
+  for (const migration of (await readdir(migrations)).filter(name => /^\d{3}_.*\.sql$/.test(name)).sort()) {
+    await admin.query(await readFile(new URL(migration, migrations), 'utf8'))
   }
 
   const pool = new pg.Pool({ database: 'postgres', user: 'wa_app', password: 'temporary-test-app', max: 2 })
-  const archive = createArchive(pool, randomBytes(32).toString('base64url'))
+  const secret = randomBytes(32).toString('base64url')
+  const archive = createArchive(pool, secret)
   t.after(async () => { await archive.close(); await pool.end() })
   const [alicia, invitada, repeated] = await Promise.all([
     archive.provision('alicia'), archive.provision('invitada'), archive.provision('alicia')
@@ -30,8 +32,8 @@ test('Archivo PostgreSQL con roles de cuenta, borrado, caducidad y las seis herr
   await assert.rejects(pool.query('SELECT * FROM wa.principals'), { code: '42501' })
 
   const now = Math.floor(Date.now() / 1000)
-  const day = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Dublin' }).format(new Date(now * 1000))
-  const dateRange = { from: day, to: day }
+  const localDay = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Dublin' })
+  const dateRange = { from: localDay.format(new Date((now - 180) * 1000)), to: localDay.format(new Date(now * 1000)) }
   const base = { kind: 'message', chatId: 'grupo-equipo', id: 'primero', sentAt: now,
     sender: 'contacto', chatName: 'Equipo', isGroup: true, text: 'Canción ' + 'x'.repeat(1700) }
   assert.equal(await archive.ingest('alicia', base), true)
@@ -46,8 +48,8 @@ test('Archivo PostgreSQL con roles de cuenta, borrado, caducidad y las seis herr
   assert.deepEqual(await archive.summary('alicia'), { messages: 4, chats: 2 })
   assert.deepEqual(await archive.summary('invitada'), { messages: 1, chats: 1 })
 
-  async function connect(profile) {
-    const server = await archive.tools(profile)
+  async function connect(profile, readerArchive = archive, coverage) {
+    const server = await readerArchive.tools(profile, coverage)
     const client = new Client({ name: 'test-archive', version: '1' })
     const [left, right] = InMemoryTransport.createLinkedPair()
     await Promise.all([server.connect(left), client.connect(right)])
@@ -59,7 +61,7 @@ test('Archivo PostgreSQL con roles de cuenta, borrado, caducidad y las seis herr
     assert.equal(result.isError, undefined, result.content[0]?.text)
     return JSON.parse(result.content[0].text)
   }
-  const [ours, theirs] = await Promise.all(['alicia', 'invitada'].map(connect))
+  const [ours, theirs] = await Promise.all(['alicia', 'invitada'].map(profile => connect(profile)))
   assert.equal((await ours.listTools()).tools.length, 6)
   assert.equal((await call(ours, 'get_status', {})).authorized_chats, 2)
   const { results: chats } = await call(ours, 'list_chats', {})
@@ -81,6 +83,151 @@ test('Archivo PostgreSQL con roles de cuenta, borrado, caducidad y las seis herr
   assert.notEqual(other.chat, first.chat)
   const denied = await theirs.callTool({ name: 'get_message_part', arguments: { chat: first.chat, id: first.id } })
   assert.equal(denied.isError, true)
+
+  await t.test('La equivalencia reconcilia chats, autores y borrados de cada titular tras reiniciar', async () => {
+    const [accountA, accountB] = await Promise.all(['alias-a','alias-b'].map(profile => archive.provision(profile)))
+    const lid = '12345@lid'
+    const pn = '447911111111@s.whatsapp.net'
+    const mapping = { kind: 'mapping', lid, pn }
+    const event = { kind: 'message', isGroup: false, chatId: lid, sender: lid, id: 'mismo',
+      text: 'Conversación sintética', sentAt: now - 60 }
+    const revoke = { ...event, kind: 'delete', chatId: pn, sentAt: now }
+    await archive.ingest('alias-a', event)
+    await archive.ingest('alias-a', revoke)
+    await archive.ingest('alias-a', { ...event, chatId: 'grupo-autores', id: 'autor', isGroup: true })
+    assert.deepEqual(await archive.summary('alias-a'), { messages: 2, chats: 3 })
+    assert.equal(await archive.ingest('alias-a', mapping), true)
+    assert.equal(await archive.ingest('alias-a', { ...mapping, pn: '447911111112@s.whatsapp.net' }), false)
+    assert.equal(await archive.ingest('alias-b', revoke), true)
+    assert.deepEqual(await archive.summary('alias-b'), { messages: 0, chats: 1 })
+
+    const restarted = createArchive(pool, secret)
+    t.after(() => restarted.close())
+    await restarted.ingest('alias-a', { ...event, chatId: 'grupo-autores', sender: pn, id: 'nuevo-autor', isGroup: true })
+    await restarted.ingest('alias-a', { ...event, id: 'posterior' })
+    await restarted.ingest('alias-a', { ...revoke, id: 'posterior' })
+    await restarted.ingest('alias-b', mapping)
+    await restarted.ingest('alias-b', { ...event, text: 'Contenido del segundo titular' })
+    assert.deepEqual(await restarted.summary('alias-a'), { messages: 4, chats: 2 })
+    assert.deepEqual(await restarted.summary('alias-b'), { messages: 1, chats: 1 })
+
+    const { rows } = await admin.query(`
+      SELECT account_id,body,deleted,author FROM wa.messages
+      WHERE account_id=ANY($1::uuid[]) ORDER BY body
+    `, [[accountA, accountB]])
+    assert.equal(rows.length, 5)
+    const fromA = rows.filter(row => row.account_id === accountA)
+    assert.equal(fromA.filter(row => row.deleted && row.body === event.text).length, 2)
+    assert.equal(new Set(fromA.filter(row => !row.deleted).map(row => row.author)).size, 1)
+    assert.deepEqual(rows.filter(row => row.account_id === accountB).map(row => [row.body, row.deleted]),
+      [['Contenido del segundo titular', true]])
+
+    const legacy = await restarted.provision('alias-legacy')
+    const oldMac = (...parts) => createHmac('sha256', secret).update(JSON.stringify(parts)).digest('base64url')
+    const oldAlias = 'chat-' + oldMac('chat', 'alias-legacy', lid).toLowerCase().replaceAll('_', '-')
+    const oldKey = oldMac('message', 'alias-legacy', lid, event.id)
+    await admin.query(`
+      WITH chat AS (
+        INSERT INTO wa.chats (account_id,alias,is_group,capture_enabled,mcp_enabled)
+        VALUES ($1,$2,false,true,true) RETURNING id
+      )
+      INSERT INTO wa.messages (account_id,chat_id,message_key,sent_at,author,body)
+      SELECT $1,id,$3,to_timestamp($4),'Contacto-antiguo','Texto de la versión 0.4.0' FROM chat
+    `, [legacy, oldAlias, oldKey, event.sentAt])
+    const oldPhoneAlias = 'chat-' + oldMac('chat', 'alias-legacy', pn).toLowerCase().replaceAll('_', '-')
+    await admin.query(`
+      WITH chat AS (
+        INSERT INTO wa.chats (account_id,alias,is_group,capture_enabled,mcp_enabled)
+        VALUES ($1,$2,false,true,true) RETURNING id
+      )
+      INSERT INTO wa.messages (account_id,chat_id,message_key,sent_at,author,body,deleted,deleted_revision)
+      SELECT $1,id,$3,now(),'Yo','',true,0 FROM chat
+    `, [legacy, oldPhoneAlias, oldMac('message', 'alias-legacy', pn, event.id)])
+    const legacyClient = await connect('alias-legacy', restarted)
+    const beforeMerge = await call(legacyClient, 'list_chats', {limit:1})
+    await restarted.ingest('alias-legacy', mapping)
+    const obsolete = await legacyClient.callTool({name:'list_chats',arguments:{cursor:beforeMerge.next_cursor}})
+    assert.equal(obsolete.isError,true)
+    assert.equal((await call(legacyClient,'get_status',{})).coverage.unresolved_deletions,true)
+    await restarted.ingest('alias-legacy', revoke)
+    assert.equal((await call(legacyClient,'get_status',{})).coverage?.unresolved_deletions,undefined)
+    const oldResult = await call(legacyClient, 'get_message_part', { chat: oldAlias, id: oldKey })
+    assert.equal(oldResult.text, 'Texto de la versión 0.4.0')
+    assert.equal(oldResult.deleted, true)
+    assert.deepEqual(await restarted.summary('alias-legacy'), { messages: 1, chats: 1 })
+  })
+
+  await t.test('Los cursores conservan el orden y su frontera con historia nueva', async () => {
+    await archive.provision('cursor-a')
+    const coverage = { incomplete: true }
+    const client = await connect('cursor-a', archive, coverage)
+    const firstItem = { kind: 'message', chatId: 'a', sender: 'a', sentAt: now - 90, id: 'uno', text: 'cursor uno' }
+    await archive.ingest('cursor-a', firstItem)
+    await archive.ingest('cursor-a', { ...firstItem, sentAt: now - 60, id: 'dos', text: 'cursor dos' })
+    await archive.ingest('cursor-a', { ...firstItem, sentAt: now - 30, chatId: 'b', sender: 'b', text: 'cursor tres' })
+    const chatsStart = await call(client, 'list_chats', { limit: 1 })
+    const pendingStart = await call(client, 'get_pending_replies', { limit: 1 })
+    const searches = { ...dateRange, query: 'cursor', limit: 1 }
+    const searchStart = await call(client, 'search_messages', searches)
+    const messages = { ...dateRange, chat: searchStart.results[0].chat, limit: 1 }
+    const messageStart = await call(client, 'get_messages', messages)
+    assert.deepEqual(searchStart.coverage, coverage)
+    assert.deepEqual((await call(client, 'get_status', {})).coverage, coverage)
+    assert.equal(searchStart.next_offset, 1)
+    assert.equal(searchStart.results[0].text, 'cursor uno')
+    assert.equal(chatsStart.results[0].chat, pendingStart.results[0].chat)
+
+    await archive.ingest('cursor-a', { ...firstItem, sentAt: now, id: 'nueva', text: 'cursor reciente' })
+    await archive.ingest('cursor-a', { ...firstItem, sentAt: now - 100, id: 'historial', text: 'cursor histórico' })
+    await archive.ingest('cursor-a', { ...firstItem, sentAt: now, chatId: 'c', id: 'extra', text: 'cursor extra' })
+    const chatsEnd = await call(client, 'list_chats', { cursor: chatsStart.next_cursor })
+    assert.equal(chatsEnd.results.length, 1)
+    assert.equal(chatsEnd.results[0].messages, 2)
+    assert.equal(chatsEnd.results[0].chat, messages.chat)
+    const pendingEnd = await call(client, 'get_pending_replies', { cursor: pendingStart.next_cursor })
+    assert.deepEqual(pendingEnd.results.map(item => item.text), ['cursor dos'])
+    const messageEnd = await call(client, 'get_messages', { ...messages, cursor: messageStart.next_cursor })
+    assert.deepEqual(messageEnd.results.map(item => item.text), ['cursor dos'])
+    const searchEnd = await call(client, 'search_messages', { ...searches, limit: 50, cursor: searchStart.next_cursor })
+    assert.deepEqual(searchEnd.results.map(item => item.text), ['cursor dos', 'cursor tres'])
+    assert.equal(searchEnd.next_cursor, null)
+    const crossed = await theirs.callTool({ name: 'search_messages', arguments: { ...searches, cursor: searchStart.next_cursor } })
+    assert.equal(crossed.isError, true)
+    const changed = await client.callTool({ name: 'search_messages',
+      arguments: { ...searches, query: 'otro', cursor: searchStart.next_cursor } })
+    assert.equal(changed.isError, true)
+  })
+
+  await t.test('Panel y archivo comparten la retención tras rollback y cambios concurrentes', async () => {
+    await admin.query(`
+      WITH holder AS (
+        INSERT INTO wa_identity.users (email,google_subject) VALUES ('titular@example.test','synthetic-holder') RETURNING id
+      )
+      INSERT INTO wa_control.links (profile,owner_id,label) SELECT 'alicia',id,'Titular' FROM holder
+    `)
+    const readDays = async db => (await db.query(`
+      SELECT a.retention_days,l.retention FROM wa.archive_info('alicia') a JOIN wa_control.links l ON l.profile='alicia'
+    `)).rows[0]
+    const transaction = await pool.connect()
+    try {
+      await transaction.query('BEGIN')
+      await transaction.query("SELECT wa.archive_retention('alicia',7)")
+      assert.deepEqual(await readDays(transaction), { retention_days: 7, retention: 7 })
+      assert.deepEqual(await readDays(pool), { retention_days: 90, retention: 90 })
+      await transaction.query('ROLLBACK')
+      assert.deepEqual(await readDays(pool), { retention_days: 90, retention: 90 })
+
+      await transaction.query('BEGIN')
+      await transaction.query("SELECT wa.archive_retention('alicia',5)")
+      const competing = archive.setRetention('alicia', 2)
+      await transaction.query('COMMIT')
+      await competing
+      assert.deepEqual(await readDays(pool), { retention_days: 2, retention: 2 })
+    } finally {
+      await transaction.query('ROLLBACK').catch(() => {})
+      transaction.release()
+    }
+  })
 
   await archive.setRetention('alicia', 1)
   assert.equal((await archive.summary('alicia')).messages, 3)

@@ -16,6 +16,5 @@ done
 test -S "$work/.s.PGSQL.5432"
 PGHOST="$work" PGPORT=5432 PGPASSWORD=temporary-admin WA_PG_ARCHIVE_TEST=temporary-container \
   node --test --test-isolation=none test/pg-archive.test.js
-podman exec -i -e PGPASSWORD=temporary-admin "$container" psql -qXw -v ON_ERROR_STOP=1 -U postgres -d postgres <db/postgres/003_identity.sql
 WA_IDENTITY_TEST_DATABASE="postgresql://wa_app:temporary-test-app@localhost/postgres?host=$work" \
-  node --test --test-isolation=none test/identity.test.js
+  node --test --test-isolation=none test/identity.test.js test/receiver.test.js

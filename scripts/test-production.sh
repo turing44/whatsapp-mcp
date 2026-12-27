@@ -29,5 +29,5 @@ sql() {
     psql -X -qw -v ON_ERROR_STOP=1 -U postgres -d postgres "$@"
 }
 sql -c "CREATE ROLE wa_app LOGIN PASSWORD 'synthetic-app'"
-for migration in db/postgres/00{1,2,3,4}_*.sql; do sql <"$migration"; done
+for migration in db/postgres/[0-9][0-9][0-9]_*.sql; do sql <"$migration"; done
 WA_PRODUCTION_TEST_DIR="$test_dir" timeout --kill-after=5s 110s node scripts/test-production.mjs

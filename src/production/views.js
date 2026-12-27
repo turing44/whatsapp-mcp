@@ -29,6 +29,7 @@ export function form(action,csrf,ticket,profile,body) {
   return '<form method="post" action="'+html(action)+'">'+hidden('csrf',csrf)+
     hidden('ticket',ticket)+hidden('profile',profile)+body+'</form>'
 }
+export const noticeVersion=1
 export function notice() {
   return `<p>Guardaremos texto y enlaces de todos los chats compatibles. Se incluirán hasta 1.000 mensajes recientes de los últimos 7 días si WhatsApp los entrega.</p>
     <p>La conservación inicial es de 90 días. Si llega un aviso de borrado, el texto archivado se conserva marcado como eliminado.</p>
@@ -36,7 +37,8 @@ export function notice() {
 }
 export const consent=`<label><input type="checkbox" name="consent" value="yes" required>Soy titular de la cuenta y acepto estas condiciones.</label>`
 export const refresh=`<script src="/refresh.js" defer></script>`
-export function pairView({name,qr,code,formFor,back,state}) {
+export const confirmRestart='<label><input type="checkbox" required name="confirm" value="yes">Reemplazar la sesión y revocar permisos</label>'
+export function pairView({name,qr,code,formFor,back,state,linked}) {
   const waiting=['qr','connecting','disconnected'].includes(state)
   const prompt = code ? `<p>En WhatsApp abre <b>Dispositivos vinculados → Vincular un dispositivo → Vincular con número de teléfono</b>. Introduce este código.</p>
     <output>${html(code)}</output><p class="muted">No compartas el código con nadie.</p>` :
@@ -47,7 +49,7 @@ export function pairView({name,qr,code,formFor,back,state}) {
     <button>Obtener código de vinculación</button>`)}</details>` :
     waiting ? '<p role="status">Conectando con WhatsApp…</p>' :
     '<p class="error">La sesión ha caducado o no se ha podido conectar. Puedes intentarlo de nuevo con el mismo número.</p>'+
-      formFor('/restart','<button>Solicitar otro QR</button>')
+      formFor('/restart',(linked?confirmRestart:'')+'<button>Solicitar otro QR</button>')
   return render('Vincular WhatsApp',`<section class="card"><small>${html(name)}</small><h1>Vincular WhatsApp</h1>
     ${prompt}<hr><a href="${html(back)}">Volver a mis cuentas</a></section>${waiting?refresh:''}`)
 }

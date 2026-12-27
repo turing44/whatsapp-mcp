@@ -8,12 +8,12 @@ export const socketFile=role=>(process.env.WA_IPC || '/ipc')+'/'+role+'.sock'
 export function client(role) {
   return (action,profile,data=null)=>new Promise((resolve,reject)=>{
     const req=http.request({socketPath:socketFile(role),path:'/',method:'POST',
-      headers:{'content-type':'application/json'},signal:AbortSignal.timeout(30000)},res=>{
+      headers:{'content-type':'application/json'},signal:AbortSignal.timeout(action==='status'?2000:30000)},res=>{
       let value=''
       res.setEncoding('utf8')
       res.on('data',chunk=>{value+=chunk})
       res.on('end',()=>{
-        if (res.statusCode!==200) return reject(new Error('Servicio de enlace no disponible'))
+        if (res.statusCode!==200) return reject(Object.assign(new Error('Servicio de enlace no disponible'), {code:res.statusCode===403?'RECEIVER_DENIED':'RECEIVER_UNAVAILABLE'}))
         try { resolve(JSON.parse(value)) } catch(e) { reject(e) }
       })
       res.on('error',reject)
@@ -33,7 +33,7 @@ export async function serveSocket(role,handle) {
     if(!validProfile(profile)) return res.sendStatus(400)
     res.json((await handle(action,profile,data))??{})
   })
-  app.use((_error,_req,res,_next)=>res.status(503).end())
+  app.use((error,_req,res,_next)=>res.status(error.code==='RECEIVER_DENIED'?403:503).end())
   const server=app.listen(file)
   await once(server,'listening')
   chmodSync(file,0o600)
