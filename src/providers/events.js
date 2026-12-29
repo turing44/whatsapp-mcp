@@ -77,6 +77,7 @@ export function messageEvent(message, metadata) {
     : identity.chatId
   if (sender === undefined) return
   if (identity.isGroup && sender) metadata.address(sender, key.participantAlt)
+  const savedName = metadata.saved(identity.isGroup ? sender : resolvedChat)
   const chatName = metadata.name(resolvedChat) ??
     (!identity.isGroup && !key.fromMe ? shortName(message.pushName) : undefined)
   return {
@@ -85,6 +86,7 @@ export function messageEvent(message, metadata) {
     sentAt,
     sender,
     text: body,
+    ...(savedName ? { savedName } : {}),
     ...(chatName ? { chatName } : {})
   }
 }
@@ -95,6 +97,7 @@ export function createMetadata(onMapping = () => true) {
   const aliases = new Map()
   const lids = new Map()
   const labels = new Map()
+  const saved = new Map()
   const expirations = new Map()
 
   function remember(map, key, value) {
@@ -116,6 +119,7 @@ export function createMetadata(onMapping = () => true) {
         lids.delete(old.phone)
       }
       if (!labels.has(phone) && labels.has(lid)) remember(labels, phone, labels.get(lid))
+      if (!saved.has(phone) && saved.has(lid)) remember(saved, phone, saved.get(lid))
       if (expirations.has(lid)) remember(expirations, phone, expirations.get(lid))
       entry = { phone, reported: false }
       aliases.set(lid, entry)
@@ -136,16 +140,38 @@ export function createMetadata(onMapping = () => true) {
   return {
     address,
     name: id => labels.get(id),
+    saved: id => saved.get(aliases.get(id)?.phone ?? id),
+    contacts(entries, snapshot = false) {
+      const changes = new Map()
+      for (const contact of entries ?? []) {
+        const id = phoneAddress(contact?.id)
+        const label = shortName(contact?.name)
+        if (!id || !label || label === contact.username) continue
+        const alt = phoneAddress(id.endsWith('@lid') ? contact.phoneNumber : contact.lid)
+        const primary = address(id)
+        remember(saved, primary, label)
+        changes.set(primary, label)
+        // Un refresco no debe crear equivalencias para toda la agenda.
+        if (snapshot && alt && id.endsWith('@lid') !== alt.endsWith('@lid') &&
+            !aliases.has(id) && !lids.has(id) && !aliases.has(alt) && !lids.has(alt)) {
+          remember(saved, alt, label)
+          changes.set(alt, label)
+        }
+      }
+      return Array.from(changes, ([id, name]) => ({ id, name }))
+    },
     disappearing: id => expirations.get(id) === true,
     mapping: mapping => alias(chatAddress(mapping?.lid), chatAddress(mapping?.pn)),
-    update(entries) {
+    update(entries, contacts = false) {
       for (const chat of entries ?? []) {
         const primary = chatAddress(chat?.id ?? chat?.jid)
         if (!primary) continue
         const alternative = primary.endsWith('@lid') ? chat?.phoneNumber ?? chat?.pnJid : chat?.lid ?? chat?.lidJid
         const id = address(primary, alternative)
         if (!id) continue
-        const title = shortName(chat.subject ?? chat.displayName ?? chat.name ?? chat.notify ?? chat.verifiedName)
+        const title = contacts ? shortName(chat.notify) ?? shortName(chat.verifiedName)
+          : shortName(chat.subject) ?? shortName(chat.displayName) ?? shortName(chat.name) ??
+            shortName(chat.notify) ?? shortName(chat.verifiedName)
         if (title) remember(labels, id, title)
         const seconds = chat.ephemeralExpiration ?? chat.ephemeralDuration
         if (seconds !== undefined || chat.ephemeralExpiration === null)

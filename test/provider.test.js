@@ -377,3 +377,42 @@ test('Un cambio de representación del mismo titular conserva la cola entre rein
   await setImmediate()
   assert.deepEqual(received,['pn-a-lid'])
 })
+
+test('El nombre guardado sobrevive a notify, pushName y cambios de dirección del remitente', async t => {
+  const env = await setup(t, {}, { account: {}, me: { id: own } })
+  await env.provider.start()
+  env.open()
+  await setImmediate()
+  const id = '98765@s.whatsapp.net', lid = '333@lid'
+  env.ev.emit('contacts.upsert', [{ id: lid, name: 'Mamá' }])
+  env.ev.emit('lid-mapping.update', { lid, pn: id })
+  env.ev.emit('contacts.update', [{ id, notify: 'Perfil' }])
+  env.notify([text('grupo'), text('directo', { key: { remoteJid: lid, id: 'directo' }, pushName: 'Otra cosa' })])
+  await setImmediate()
+  assert.deepEqual(env.stored.filter(e=>e.kind==='message').map(e=>e.savedName), ['Mamá','Mamá'])
+  env.ev.emit('contacts.update', [{ id, name: 'María' }])
+  await setImmediate()
+  assert.deepEqual(env.stored.at(-1), {kind:'names',entries:[{ id, name:'María' }]})
+})
+
+test('El refresco de agenda lee páginas completas sin cambiar el estado de sincronización', async () => {
+  const { savedContacts } = await import('../src/providers/contact-sync.js')
+  const versions = []
+  const socket = { getMediaHost: () => 'test.invalid', query: async request => {
+    const attrs = request.content[0].content[0].attrs
+    versions.push(attrs.version)
+    return attrs
+  } }
+  const action = (id,name,operation=0) => ({ index:['contact',id],operation,syncAction:{value:{contactAction:{fullName:name}}} })
+  const contacts = await savedContacts(socket, {
+    extract: async attrs => ({ [attrs.name]: {snapshot:attrs.version==='0',patches:[],hasMorePatches:attrs.version==='0'} }),
+    apply: async (name,page,state,getKeys,options,host,verify) => {
+      assert.deepEqual(verify,{snapshot:true,patch:true})
+      return {state:{version:state.version+1}, mutations:page.snapshot ?
+        [action('12@lid','Viejo'),action('13@lid','Quitado')] :
+        [action('12@lid','Nuevo'),action('13@lid',null,WAProto.SyncdMutation.SyncdOperation.REMOVE)]}
+    }
+  })
+  assert.deepEqual(versions,['0','1'])
+  assert.deepEqual(contacts.map(c=>c.name),['Nuevo'])
+})

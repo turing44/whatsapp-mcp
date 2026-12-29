@@ -72,6 +72,8 @@ export function panel(app,{identity,pool,archive,origin,bridge},auth) {
         ${!l.enabled?controls('/resume',(l.consent_at?'':notice()+consent)+'<button>Reanudar conexión</button>'):
         (!l.linked || ['offline','qr','error','logged_out'].includes(status))?
           controls('/resume','<button>Vincular WhatsApp</button>'):''}
+        ${!target && l.linked && l.enabled && status==='connected'?controls('/contacts',
+          '<button class="secondary">Actualizar nombres de la agenda</button><small>WhatsApp puede compartir los nombres que guardaste. Solo se conservan los de tus conversaciones. Serán visibles al consultar por MCP.</small>'):''}
         <details><summary>Privacidad y conexión</summary>
           <p>Se archivan todos los chats de texto compatibles, incluidos los mensajes marcados como eliminados. El administrador puede volver a autorizar la consulta por MCP. Para bloquear el acceso al archivo, pausa la conexión.</p>
           ${controls('/retention',`<label>Días de conservación<input type="number" min="1" max="3650" required name="days" value="${l.retention}"></label>
@@ -132,6 +134,16 @@ export function panel(app,{identity,pool,archive,origin,bridge},auth) {
     if(!link) return fail(res,'Cuenta no disponible.',404)
     req.ctx.link=link
     next()
+  })
+  router.post('/contacts',async(req,res)=>{
+    const {link,actor}=req.ctx
+    if(actor.id!==link.owner_id || !link.enabled || !link.linked || !link.consent_at)
+      return fail(res,'La cuenta no está disponible.',403)
+    const result=await bridge('contacts',link.profile,{generation:link.generation}).catch(()=>null)
+    if(!Number.isInteger(result?.updated)) return fail(res,'No se pudo actualizar la agenda. Comprueba la conexión y espera un minuto antes de reintentar.',503)
+    res.send(render('Agenda',`<section class="card"><h1>Agenda revisada</h1>
+      <p>${result.updated===0?'No se encontraron cambios para tus conversaciones.':'Nombres actualizados en el archivo · '+result.updated}</p>
+      <p>Los cambios aparecerán en tu próxima consulta al asistente.</p><a href="/">Volver al panel</a></section>`))
   })
   router.post('/approve',async(req,res)=>{
     const {actor,link,ticket}=req.ctx
@@ -215,6 +227,6 @@ export function panel(app,{identity,pool,archive,origin,bridge},auth) {
     }
     res.redirect(303,['resume','restart'].includes(action)?pairUrl(ticket,l.profile):panelUrl(ticket))
   })
-  const paths=new Set(['/','/connect','/pair','/pair-code','/invite-user','/link','/approve','/pause','/withdraw','/resume','/restart','/retention'])
+  const paths=new Set(['/','/contacts','/connect','/pair','/pair-code','/invite-user','/link','/approve','/pause','/withdraw','/resume','/restart','/retention'])
   app.use((req,res,next)=>paths.has(req.path)?router(req,res,next):next())
 }

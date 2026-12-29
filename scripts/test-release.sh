@@ -33,7 +33,7 @@ if [[ ${WA_TEST_FROM_040:-0} == 1 ]]; then
   # Solo usa el lanzador anterior versionado y sus imágenes ya preparadas.
   git -C "$project" show 2bb424e:prod >prod-legacy
   mkdir "$work/new-schema"
-  mv db/postgres/00[567]_*.sql "$work/new-schema/"
+  mv db/postgres/00[5678]_*.sql "$work/new-schema/"
   bash prod-legacy configurar test.invalid
   bash prod-legacy iniciar
   mv "$work/new-schema"/*.sql db/postgres/

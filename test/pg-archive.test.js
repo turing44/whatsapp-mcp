@@ -84,6 +84,37 @@ test('Archivo PostgreSQL con roles de cuenta, borrado, caducidad y las seis herr
   const denied = await theirs.callTool({ name: 'get_message_part', arguments: { chat: first.chat, id: first.id } })
   assert.equal(denied.isError, true)
 
+  await t.test('Los nombres de agenda prevalecen por titular, también antes de la equivalencia y tras reiniciar', async () => {
+    const a = 'agenda-a', b = 'agenda-b'
+    const account = await archive.provision(a)
+    await archive.provision(b)
+    const lid = '555@lid', pn = '44222@s.whatsapp.net'
+    const msg = { kind: 'message', chatId: lid, id: 'm1', sentAt: now - 60, text: 'hola', sender: lid, chatName: 'Perfil' }
+    for (const profile of [a, b]) await archive.ingest(profile, msg)
+    const names = { kind: 'names', entries: [{ id: lid, name: 'Mamá' }, { id: '556@lid', name: 'Sin chat' }] }
+    assert.equal(await archive.ingest(a, names), 1)
+    assert.equal(await archive.ingest(a, names), 0)
+    assert.equal((await admin.query('SELECT count(*)::int AS n FROM wa.contact_names WHERE account_id=$1', [account])).rows[0].n, 1)
+    await archive.ingest(a, { kind: 'mapping', lid, pn })
+    const fresh = createArchive(pool, secret)
+    t.after(() => fresh.close())
+    await fresh.ingest(a, { ...msg, id: 'm2', chatId: pn, sender: pn, chatName: 'Nuevo perfil', sentAt: now })
+    await fresh.ingest(a, { ...msg, id: 'm3', sender: null, sentAt: now - 30 })
+    const client = await connect(a, fresh)
+    const [chat] = (await call(client, 'list_chats', {})).results
+    assert.equal(chat.saved_contact, true)
+    assert.equal(chat.chat_name, 'Mamá')
+    const messages = (await call(client, 'get_messages', { ...dateRange, chat: chat.chat })).results
+    assert.deepEqual(messages.map(m => m.author), ['Mamá','Yo','Mamá'])
+    assert.equal(messages[1].from_me, true)
+    assert.equal((await call(client, 'get_pending_replies', {})).results[0].author,'Mamá')
+    assert.equal((await call(await connect(b), 'list_chats', {})).results[0].chat_name, 'Perfil')
+    await fresh.ingest(a, { ...msg, id: 'm4', savedName: 'María' })
+    assert.equal((await call(client, 'get_message_part', { chat: chat.chat, id: messages[0].id })).author,'María')
+    assert.equal(await fresh.ingest(a, {kind:'names',entries:[{id:pn,name:'Yo'}]}), 1)
+    assert.equal((await call(client, 'get_message_part', { chat: chat.chat, id: messages[0].id })).from_me, false)
+  })
+
   await t.test('La equivalencia reconcilia chats, autores y borrados de cada titular tras reiniciar', async () => {
     const [accountA, accountB] = await Promise.all(['alias-a','alias-b'].map(profile => archive.provision(profile)))
     const lid = '12345@lid'

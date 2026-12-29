@@ -1,3 +1,4 @@
+import { savedContacts } from './contact-sync.js'
 import { openOutbox } from './outbox.js'
 import { constants } from 'node:fs'
 import { chmod, lstat, mkdir, open } from 'node:fs/promises'
@@ -49,7 +50,7 @@ function registeredIdentity(creds) {
 export function createBaileysProvider({
   directory, onStatus, onEvent, verifyOwner: authorizeOwner, outbox, historyDays = 7, historyLimit = 1000
 }, {
-  makeSocket = makeWASocket, openSession = useSqliteAuthState, wait = sleep, now = Date.now
+  readContacts = savedContacts, makeSocket = makeWASocket, openSession = useSqliteAuthState, wait = sleep, now = Date.now
 } = {}) {
   if (typeof directory !== 'string' || !directory || typeof onStatus !== 'function' ||
       typeof onEvent !== 'function' || typeof authorizeOwner !== 'function')
@@ -84,6 +85,7 @@ export function createBaileysProvider({
       try {
         await run.persisting
         await run.delivering
+        await run.savingNames
       } finally {
         run.session.close()
         try {
@@ -242,13 +244,46 @@ export function createBaileysProvider({
     for (const event of recent.reverse()) enqueue(run, event)
   }
 
+  // No escribir la agenda en la cola duradera. El archivo selecciona únicamente
+  // a los interlocutores que ya conoce. Los nuevos llevan su nombre en el mensaje.
+  function saveNames(run, changes) {
+    const saving = run.savingNames.then(async () => {
+      await run.delivering
+      let updated = 0
+      for (let i = 0; i < changes.length; i += 250) {
+        if (!run.holders || run.terminal || run.stopping || run !== current) throw Error('Sesión no disponible')
+        updated += await onEvent({ kind: 'names', entries: changes.slice(i, i + 250) }) || 0
+      }
+      return updated
+    })
+    run.savingNames = saving.catch(() => {})
+    return saving
+  }
+
+  async function refreshContacts() {
+    const run = current
+    if (!run?.online || !run.holders || run.stopping || run.terminal) throw Error('Sesión no disponible')
+    const sequence = run.sequence
+    const entries = await readContacts(run.socket)
+    if (run !== current || run.sequence !== sequence || run.stopping || run.terminal) throw Error('Sesión modificada')
+    const changes = run.metadata.contacts(entries, true)
+    return saveNames(run, changes)
+  }
+
   function observe(run) {
     const events = run.socket.ev
     const metadata = run.metadata
     events.on('creds.update', () => {
       if (registeredIdentity(run.session.state.creds)) void persist(run)
     })
-    for (const type of ['chats.upsert', 'chats.update', 'contacts.upsert', 'contacts.update', 'groups.upsert', 'groups.update'])
+    for (const type of ['contacts.upsert', 'contacts.update']) {
+      events.on(type, entries => {
+        metadata.update(entries, true)
+        const names = metadata.contacts(entries)
+        if (run.holders && names.length) void saveNames(run, names)
+      })
+    }
+    for (const type of ['chats.upsert', 'chats.update', 'groups.upsert', 'groups.update'])
       events.on(type, entries => metadata.update(entries))
     events.on('lid-mapping.update', mapping => metadata.mapping(mapping))
     events.on('messages.upsert', ({ type, messages }) => {
@@ -339,7 +374,7 @@ export function createBaileysProvider({
       try {
         const session = await privateSession(directory, openSession)
         run = {
-          session, provisional: [], provisionalBytes: 0, persisting: Promise.resolve(),
+          session, savingNames: Promise.resolve(), provisional: [], provisionalBytes: 0, persisting: Promise.resolve(),
           historyKeys: new Set(), historySince: seconds() - historyDays * 86400, sequence: 0
         }
         run.metadata = createMetadata(event => enqueue(run, event))
@@ -406,5 +441,5 @@ export function createBaileysProvider({
     }
   }
 
-  return { start, stop: () => serialize(() => current && close(current, 'disconnected')), requestPairingCode }
+  return { start, refreshContacts, stop: () => serialize(() => current && close(current, 'disconnected')), requestPairingCode }
 }

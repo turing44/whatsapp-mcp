@@ -23,6 +23,18 @@ export function createArchive(pool, secret) {
   const chatAlias = (profile, jid) => 'chat-' + mac('chat', profile, jid).toLowerCase().replaceAll('_', '-')
   const addressPurpose = profile => 'archive-contact-address:' + profile
 
+  async function saveNames(db, profile, entries) {
+    check(Array.isArray(entries) && entries.length <= 250, 'Lista de nombres no válida.')
+    const names = entries.map(entry => {
+      check(typeof entry?.id === 'string' && /^\d{1,70}@(s\.whatsapp\.net|lid)$/.test(entry.id) &&
+        typeof entry.name === 'string' && entry.name.length <= 120 && !!entry.name.trim() &&
+        !/[\x00-\x1f\x7f]/.test(entry.name), 'Nombre de contacto no válido.')
+      return { alias: chatAlias(profile, entry.id), name: entry.name.trim() }
+    })
+    const { rows } = await db.query('SELECT wa.archive_save_names($1) AS updated', [JSON.stringify(names)])
+    return rows[0].updated
+  }
+
   async function accountInfo(profile, db = pool) {
     validateProfile(profile)
     const { rows } = await db.query('SELECT * FROM wa.archive_info($1)', [profile])
@@ -64,6 +76,10 @@ export function createArchive(pool, secret) {
     },
 
     async ingest(profile, event, db = pool) {
+      if (event?.kind === 'names') {
+        const { id } = await accountInfo(profile, db)
+        return saveNames(accountPool(profile, id, 'receive'), profile, event.entries)
+      }
       if (event?.kind === 'mapping') {
         check(typeof event.lid === 'string' && /^\d{1,60}@lid$/.test(event.lid) &&
           typeof event.pn === 'string' && /^\d{1,60}@s\.whatsapp\.net$/.test(event.pn), 'Equivalencia inválida.')
@@ -103,6 +119,9 @@ export function createArchive(pool, secret) {
         const legacyKeys = addresses.map(address => mac('message', profile, address, event.id))
         const { rows } = await connection.query(
           'SELECT wa.archive_ingest($1,$2,$3,$4,$5,$6,$7,$8,$9) AS inserted', [...values, legacyKeys])
+        const contact = event.isGroup ? event.sender : event.chatId
+        if (!deleted && contact && event.savedName)
+          await saveNames(connection, profile, [{ id: contact, name: event.savedName }])
         await connection.query('COMMIT')
         return rows[0].inserted
       } catch (error) {

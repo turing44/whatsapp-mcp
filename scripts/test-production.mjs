@@ -44,6 +44,9 @@ const fakeProvider = createBridge({
     return {
       async start() { options.onStatus({ state: 'qr', qr: 'synthetic-qr' }) },
       async stop() { options.onStatus({ state: 'disconnected' }) },
+      async refreshContacts() {
+        return options.onEvent({ kind: 'names', entries: [{ id: '55123@lid', name: 'Contacto guardado' }] })
+      },
       async requestPairingCode(phone) {
         assert.equal(phone, '+' + fakePhone)
         return fakeCode
@@ -163,7 +166,7 @@ try {
   const sentAt = Math.floor(Date.now() / 1000)
   const message = {
     kind: 'message', chatId: 'grupo-ficticio', id: 'm1', sentAt,
-    sender: 'contacto-ficticio', chatName: 'Agenda de prueba', text: 'Comida de prueba https://example.test', isGroup: true
+    sender: '55123@lid', chatName: 'Agenda de prueba', text: 'Comida de prueba https://example.test', isGroup: true
   }
   await simulated.onEvent(message)
   await simulated.onEvent({ kind: 'delete', chatId: message.chatId, id: message.id, sentAt, isGroup: true })
@@ -222,6 +225,17 @@ try {
   assert.equal(results.length, 1)
   assert.equal(results[0].text, message.text)
   assert.equal(results[0].deleted, true)
+
+  stage = 'agenda del titular'
+  await page.goto(origin)
+  await page.getByRole('button', { name: 'Actualizar nombres de la agenda' }).click()
+  await page.getByText('Nombres actualizados en el archivo · 1').waitFor()
+  const renamed = await mcp.callTool({ name: 'search_messages', arguments: { from: day, to: day, query: 'comida' } })
+  const [updated] = JSON.parse(renamed.content[0].text).results
+  assert.equal(updated.author, 'Contacto guardado')
+  assert.equal(updated.chat_name, message.chatName)
+  assert.equal(updated.author_id, results[0].author_id)
+  assert.equal(updated.from_me, false)
 
   stage = 'revocación desde el panel'
   await page.goto(origin)

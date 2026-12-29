@@ -31,7 +31,7 @@ export function form(action,csrf,ticket,profile,body) {
 }
 export const noticeVersion=1
 export function notice() {
-  return `<p>Guardaremos texto y enlaces de todos los chats compatibles. Se incluirán hasta 1.000 mensajes recientes de los últimos 7 días si WhatsApp los entrega.</p>
+  return `<p>Guardaremos texto, enlaces y los nombres disponibles de los contactos de los chats compatibles. Se incluirán hasta 1.000 mensajes recientes de los últimos 7 días si WhatsApp los entrega.</p>
     <p>La conservación inicial es de 90 días. Si llega un aviso de borrado, el texto archivado se conserva marcado como eliminado.</p>
     <p><strong>El administrador también podrá consultar tus chats por MCP.</strong> Usamos un cliente no oficial de WhatsApp. Puedes pausar la captura y revocar permisos desde este panel.</p>`
 }

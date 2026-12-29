@@ -50,6 +50,12 @@ export function createBridge({factory,root,deliver,ttl=10*60*1000}) {
       const generation=data?.generation
       if(!Number.isSafeInteger(generation) || generation<0 || (entry && generation<entry.generation))
         throw Error('Sesión obsoleta')
+      if(action==='contacts') {
+        if(entry?.generation!==generation || !entry?.verified || entry.status.state!=='connected' ||
+          (entry.lastRefresh && Date.now()-entry.lastRefresh<60000)) throw Error('Agenda no disponible')
+        entry.lastRefresh=Date.now()
+        return {updated:await entry.provider.refreshContacts()}
+      }
       if(action==='code') {
         if(entry?.generation!==generation || entry.status.state!=='qr' || !/^\+?[1-9]\d{6,14}$/.test(data.phone)) throw Error('Código no disponible')
         if(entry.last && Date.now()-entry.last<60000) throw Error('Espera un minuto')
@@ -106,7 +112,7 @@ export function createBridge({factory,root,deliver,ttl=10*60*1000}) {
           },
           async onEvent(event) {
             if(!session.verified || sessions.get(profile)!==session) throw Error('Falta verificar')
-            await send('ingest',{event})
+            return send('ingest',{event})
           }
         })
       } catch(e) {outbox.close();throw e}

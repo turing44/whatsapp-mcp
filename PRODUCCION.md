@@ -32,6 +32,14 @@ Inicia la conexión desde la cuenta personal del asistente. Añade el servidor M
 
 ChatGPT y Claude tienen retornos preconfigurados. Para otro cliente compatible con descubrimiento, registro dinámico, OAuth 2.0 con PKCE S256 y MCP por HTTP, añade su URL **exacta** de retorno a `callbacks` en la configuración privada. Se admite HTTPS o HTTP en la dirección local de bucle. Revisa antes el proveedor. No uses comodines. El cliente debe admitir `none` o `client_secret_post`. La compatibilidad con todos los clientes no está garantizada. Consulta la [especificación de autorización MCP](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization).
 
+## Nombres de contactos
+
+El MCP da prioridad al nombre que guardaste en tu agenda cuando WhatsApp lo comparte con el dispositivo vinculado. Si ves un nombre de perfil, entra como titular en **Mis cuentas** y pulsa **Actualizar nombres de la agenda** con la sesión conectada. Espera al menos un minuto entre intentos. Haz otra consulta a tu asistente desde la primera página. El permiso MCP y la sesión de WhatsApp se mantienen.
+
+- En conversaciones individuales, `list_chats` devuelve `saved_contact` para indicar si se ha encontrado un nombre guardado. Si falta, se utiliza el título disponible del chat o el nombre de perfil.
+- En grupos se conserva el título del grupo. Si se desconoce el nombre del remitente, se mantiene su seudónimo. `from_me` distingue los mensajes propios, incluso con contactos llamados «Yo». Para distinguir homónimos dentro de un chat, usa `author_id`.
+- El refresco procesa en memoria los contactos que WhatsApp entrega. Guarda únicamente nombres asociados a chats individuales o remitentes del archivo, separados por perfil. Los permisos MCP también permiten ver estos nombres. Se aplican a los mensajes anteriores y se conservan en las copias cifradas. Si un contacto deja de aparecer en la agenda, puede mantenerse el último nombre conocido. Los cambios hechos en el panel no editan la agenda del teléfono.
+
 ## Qué se archiva y quién puede consultarlo
 
 - Todos los chats compatibles con texto y enlaces. El historial inicial está limitado a siete días y 1.000 mensajes por ejecución si WhatsApp los entrega. Se excluyen archivos multimedia, estados, canales, mensajes de visualización única y temporales identificables. No siempre hay metadatos suficientes para detectar mensajes temporales. Puede haber huecos por desconexiones, fallos o límites de la cola de escritura.
