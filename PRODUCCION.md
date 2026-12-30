@@ -9,7 +9,7 @@ La web sirve para acceder a la cuenta, administrar números e invitar a personas
 ## Primera activación en la VM preparada
 
 1. Crea un [túnel de Cloudflare con nombre](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/) en **Networking → Tunnels**. Copia únicamente el token del conector. No instales otro proceso de cloudflared en la VM.
-2. En una terminal privada, como el usuario `alicia`, ejecuta los comandos de abajo. Introduce el token en la entrada oculta y después el correo del primer administrador. Se mostrará una invitación privada de un solo uso, válida durante 48 horas. El token y la invitación dan acceso sensible. No los pegues en el chat ni los captures en pantalla.
+2. En una terminal privada, como tu usuario normal, ejecuta los comandos de abajo. Introduce el token en la entrada oculta y después el correo del primer administrador. Se mostrará una invitación privada de un solo uso, válida durante 48 horas. El token y la invitación dan acceso sensible. No los pegues en el chat ni los captures en pantalla.
 
 ```bash
 cd ~/whatsapp-drive
@@ -173,4 +173,3 @@ Con Node 24, ejecuta `npm ci --ignore-scripts` y `npm test`. Las tres pruebas qu
 
 Para el recorrido móvil, `bash scripts/test-production.sh` requiere Podman, Chromium, openssl, playwright-core y la ruta del ejecutable en `CHROMIUM_PATH`. Ejecuta el panel real con HTTPS local, un proveedor simulado y PostgreSQL desechable. El retorno OAuth se intercepta dentro de Chromium. No conecta un teléfono real.
 
-Con una cuenta de GitHub autorizada en la CLI, comprueba el destino con `gh auth status` y usa `gh repo create whatsapp-mcp --private --source=. --remote=origin --push` solo si aún no existe el repositorio. Revisa primero el historial y la lista de ficheros versionados. No subas `production-data/`, las copias ni secretos.

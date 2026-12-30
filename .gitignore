@@ -16,3 +16,9 @@ family-data/
 *.age
 production-data/
 *.bundle
+
+# Ajustes locales de agentes. AGENTS.md, CLAUDE.md y .claude/settings.json sí se pueden versionar.
+.claude/settings.local.json
+.claude/worktrees/
+CLAUDE.local.md
+AGENTS.override.md

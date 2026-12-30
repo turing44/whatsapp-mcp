@@ -31,7 +31,7 @@ export WA_PROD_STACK=$id-source
 cd "$src"
 if [[ ${WA_TEST_FROM_040:-0} == 1 ]]; then
   # Solo usa el lanzador anterior versionado y sus imágenes ya preparadas.
-  git -C "$project" show 2bb424e:prod >prod-legacy
+  git -C "$project" show f8fc952:prod >prod-legacy
   mkdir "$work/new-schema"
   mv db/postgres/00[5678]_*.sql "$work/new-schema/"
   bash prod-legacy configurar test.invalid

@@ -10,7 +10,7 @@ fail() { printf '%s\n' "$*" >&2; exit 1; }
 if [[ $action == ayuda ]]; then
   cat <<'HELP'
 ./prod preparar                         Construir las imágenes
-./prod configurar wa.example.com   Inicializar un entorno privado
+./prod configurar wa.example.com         Inicializar un entorno privado
 ./prod iniciar                          Iniciar y aplicar las migraciones
 ./prod actualizar                       Copiar, reconstruir y reiniciar los servicios
 ./prod admin correo                     Crear una invitación privada de administrador
