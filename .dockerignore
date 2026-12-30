@@ -13,9 +13,10 @@
 !compose.yaml
 !compose.family.yaml
 !README.md
-!PERSONAL.md
+!AGENTS.md
+!docs
+!docs/**
 !LICENSE
-!FAMILIA.md
 !scripts
 !scripts/**
 !test

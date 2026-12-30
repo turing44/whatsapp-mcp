@@ -1,10 +1,14 @@
 # Archivo familiar 0.5 · Guía de producción
 
+[English](../production.md) · **Español**
+
 **URL común del conector** — `https://wa.example.com/mcp`
+
+> `wa.example.com` es un ejemplo. Sustitúyelo por tu dominio.
 
 La web sirve para acceder a la cuenta, administrar números e invitar a personas. Las conversaciones se consultan desde un asistente MCP. Cada autorización da acceso de lectura a un WhatsApp. No hay herramientas de envío ni tareas de resumen automático. No se usa Google Drive ni una API de IA de pago.
 
-**Si vienes de la versión 0.4**, revisa [los cambios y las autorizaciones](CAMBIOS-0.5.md). Aplica `./prod actualizar` antes de activar la dirección pública. Los clientes requieren una autorización nueva.
+**Si vienes de la versión 0.4**, revisa [los cambios y las autorizaciones](cambios-0.5.md). Aplica `./prod actualizar` antes de activar la dirección pública. Los clientes requieren una autorización nueva.
 
 ## Primera activación en la VM preparada
 
@@ -82,7 +86,7 @@ El MCP da prioridad al nombre que guardaste en tu agenda cuando WhatsApp lo comp
 | `wa-prod-backup` | Copia cifrada sin red. Usa una conexión administrativa de base de datos y únicamente el destinatario público de age |
 | `wa-prod-tunnel` | cloudflared con token en fichero. Arranca cuando se configura el token |
 
-Cada receptor mantiene su propia sesión dentro del mismo contenedor de proveedor. Un fallo del proceso puede afectar a todos. La aplicación habla con el puente mediante sockets Unix privados y acepta eventos normalizados. Solo el adaptador conoce el protocolo de WhatsApp. Consulta [el contrato del proveedor](src/providers/README.md) para sustituir Baileys. La sesión SQLite contiene las claves del dispositivo. Los mensajes de producción se guardan en PostgreSQL.
+Cada receptor mantiene su propia sesión dentro del mismo contenedor de proveedor. Un fallo del proceso puede afectar a todos. La aplicación habla con el puente mediante sockets Unix privados y acepta eventos normalizados. Solo el adaptador conoce el protocolo de WhatsApp. Consulta [el contrato del proveedor](proveedor-whatsapp.md) para sustituir Baileys. La sesión SQLite contiene las claves del dispositivo. Los mensajes de producción se guardan en PostgreSQL.
 
 Las cuentas se crean en una instalación independiente de `./wa` y `./familia`. Esos archivos anteriores quedan intactos. No hay importación automática de archivos SQLite históricos. Para esta VM se partió de un perfil familiar vacío y sin teléfono.
 
@@ -122,6 +126,26 @@ cd ~/whatsapp-drive
 ./prod iniciar
 ./prod estado
 ```
+
+| Comando | Función |
+| --- | --- |
+| `./prod preparar` | Construir las imágenes |
+| `./prod configurar DOMINIO` | Inicializar un entorno privado |
+| `./prod iniciar` | Iniciar y aplicar las migraciones |
+| `./prod parar` | Apagar sin borrar datos |
+| `./prod estado` | Comprobar servicios, túnel y última copia |
+| `./prod actualizar` | Copiar, reconstruir y reiniciar los servicios |
+| `./prod activar` | Configurar el túnel y crear la primera invitación |
+| `./prod admin CORREO` | Crear una invitación privada de administrador |
+| `./prod token` | Guardar en privado el token de Cloudflare |
+| `./prod copia` | Crear una copia local cifrada |
+| `./prod verificar COPIA CLAVE` | Ensayar la recuperación en un destino desechable |
+| `./prod restaurar COPIA CLAVE` | Recuperar en una instalación vacía |
+| `./prod corte` | Detener la fuente y producir la última copia de migración |
+| `./prod cancelar-corte` | Volver a habilitar el arranque en la fuente |
+| `./prod privacidad` | Exportar bajas, exclusiones y plazos vigentes |
+| `./prod revisar FICHERO` | Aplicar bajas, exclusiones y plazos antes de publicar |
+| `./prod publicar` | Publicar el túnel tras una restauración |
 
 En una VM ya configurada, conserva el paquete anterior, comprueba la copia y ejecuta `./prod actualizar`. La actualización conserva el bloqueo de la instalación, construye las imágenes, detiene el acceso y deja una copia `wa-update-*.age` fuera de la rotación antes de migrar. Aplica las migraciones pendientes en una transacción. Las imágenes se identifican por su contenido. Revisa y actualiza las versiones fijadas antes de publicar cada nueva versión.
 

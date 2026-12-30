@@ -12,7 +12,7 @@ const uploads = 'https://www.googleapis.com/upload/drive/v3/files'
 const folderType = 'application/vnd.google-apps.folder'
 
 function oauth() {
-  check(existsSync('private/google-client.json'), 'Falta private/google-client.json. Consulta PERSONAL.md.')
+  check(existsSync('private/google-client.json'), 'Falta private/google-client.json. Consulta docs/es/personal.md.')
   const app = JSON.parse(readFileSync('private/google-client.json', 'utf8')).installed
   check(app?.client_id && app.client_secret, 'Usa un cliente OAuth de escritorio.')
   return new OAuth2Client(app.client_id, app.client_secret, redirect)

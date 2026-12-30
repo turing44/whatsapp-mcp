@@ -1,63 +1,65 @@
-# PostgreSQL y paso a producción
+# PostgreSQL and the move to production
 
-## Alcance del ensayo inicial
+**English** · [Español](../../docs/es/postgresql.md)
 
-Este documento conserva la evaluación de diseño previa a la versión 0.4. El [despliegue actual](../../PRODUCCION.md) aplica las migraciones 001 a 004 en una instalación nueva. El ensayo descrito aquí utiliza solo la 001 y no modifica las otras instalaciones. Para probar las migraciones restantes usa los scripts de integración de la guía actual.
+## Scope of the initial rehearsal
 
-## Elección de base de datos
+This document preserves the design evaluation that preceded version 0.4. The [current deployment](../../docs/production.md) applies all numbered migrations on a new installation. The rehearsal described here uses only 001 and does not modify the other installations. To test the remaining migrations, use the integration scripts in the current guide.
 
-| Opción | Valor para hasta 50 personas | Coste operativo |
+## Database choice
+
+| Option | Value for up to 50 people | Operating cost |
 | --- | --- | --- |
-| SQLite por número | Muy sencillo de copiar y suficiente para un prototipo de texto | El MCP tiene acceso a todos los directorios. Los permisos dependen del código y las migraciones se repiten por archivo |
-| PostgreSQL en un contenedor dedicado | Permisos por fila, integridad entre cuentas y chats, índices, transacciones y copias lógicas en línea | Hay que mantener el servidor, sus credenciales, las actualizaciones y las copias externas |
-| PostgreSQL gestionado | El proveedor puede asumir parte del mantenimiento y la recuperación | Coste recurrente, dependencia de red y datos fuera de la VM |
-| MariaDB o MySQL | También admiten el volumen esperado | Habría que diseñar otro mecanismo de aislamiento equivalente al probado con las políticas de PostgreSQL |
+| SQLite per number | Very easy to copy and enough for a text prototype | The MCP has access to every directory. Permissions depend on the code, and migrations are repeated per file |
+| PostgreSQL in a dedicated container | Row permissions, integrity between accounts and chats, indexes, transactions and online logical backups | The server, its credentials, updates and external backups must be maintained |
+| Managed PostgreSQL | The provider can take on part of the maintenance and recovery | Recurring cost, network dependency and data outside the server |
+| MariaDB or MySQL | They also support the expected volume | Another isolation mechanism equivalent to the one tested with PostgreSQL policies would have to be designed |
 
-La decisión propuesta es PostgreSQL 18 local para los datos de aplicación. El argumento principal es la separación de permisos en la base. El volumen por sí solo no obliga a abandonar SQLite. La [documentación de PostgreSQL sobre políticas por fila](https://www.postgresql.org/docs/18/ddl-rowsecurity.html) explica las excepciones para propietarios, superusuarios y cuentas con BYPASSRLS. No se debe conceder ninguno de esos privilegios al MCP o a los receptores.
+The proposed decision is local PostgreSQL 18 for application data. The main argument is the separation of permissions in the database. Volume alone is no reason to leave SQLite. The [PostgreSQL documentation on row policies](https://www.postgresql.org/docs/18/ddl-rowsecurity.html) explains the exceptions for owners, superusers and accounts with BYPASSRLS. None of those privileges should be granted to the MCP or to the receivers.
 
-## Prueba reproducible
+## Reproducible test
 
-Desde la raíz del proyecto con Podman y su imagen oficial disponible, ejecuta `bash db/postgres/test.sh`. Usa dos contenedores temporales con almacenamiento en memoria, red deshabilitada y sin puertos publicados. El nombre de imagen es una etiqueta de mantenimiento de la rama 18. Antes del despliegue se debe fijar una imagen revisada por digest y definir su actualización.
+From the project root, with Podman and its official image available, run `bash db/postgres/test.sh`. It uses two temporary containers with in-memory storage, networking disabled and no published ports. The image name is a maintenance tag of the 18 branch. Before deployment, pin a reviewed image by digest and define how it is updated.
 
-- 50 cuentas de prueba con los mismos nombres de chat, identificadores y claves de mensajes. Cada una tiene 1.000 mensajes en cada uno de tres chats. Uno es privado y otro tiene la captura pausada pero conserva acceso al historial.
-- 50 conexiones de lectura lanzadas en paralelo comprueban tanto el recuento como el contenido esperado, sin filtro de cuenta en la consulta. También se prueba una conexión sin asignación.
-- Un receptor puede insertar en un chat permitido. Se comprueba que no pueda leer mensajes, escribir en otra cuenta o capturar en un chat pausado. Repetir un mensaje mantiene una única fila.
-- Al retirar el permiso del chat se oculta el historial. Al desactivar la cuenta, la otra conserva su acceso.
-- La prueba recrea los roles sin contraseñas en una instancia nueva y transfiere un volcado lógico por una tubería local. Comprueba 150.001 filas y las políticas de acceso restauradas. Esto prueba el archivo SQL, sin incluir sesiones de WhatsApp, credenciales, código, permisos OAuth ni la administración de copias cifradas.
+- 50 test accounts with the same chat names, identifiers and message keys. Each has 1,000 messages in each of three chats. One is private, and another has capture paused but keeps access to its history.
+- 50 read connections launched in parallel check both the count and the expected content, with no account filter in the query. A connection with no assignment is also tested.
+- A receiver can insert into a permitted chat. The test checks that it cannot read messages, write to another account or capture in a paused chat. Repeating a message keeps a single row.
+- Removing the chat permission hides the history. When an account is disabled, the other keeps its access.
+- The test recreates the roles without passwords in a new instance and transfers a logical dump through a local pipe. It checks 150,001 rows and the restored access policies. This tests the SQL archive. It does not include WhatsApp sessions, credentials, code, OAuth permissions or the management of encrypted backups.
 
-El ensayo usa datos sintéticos. No mide la capacidad de mantener 50 sockets reales de WhatsApp, el rendimiento sostenido, el consumo de recursos por receptor o la latencia de las aplicaciones móviles.
+The rehearsal uses synthetic data. It does not measure the capacity to maintain 50 real WhatsApp sockets, sustained performance, resource use per receiver or the latency of mobile applications.
 
-## Límites del aislamiento
+## Limits of the isolation
 
-El esquema vincula la cuenta de WhatsApp a un identificador estable. Cada conexión de servicio se asocia a una cuenta y a una función mediante `session_user`. Un lector solo consulta los chats permitidos. Un receptor solo inserta en chats con captura habilitada. La clave externa compuesta impide mezclar cuentas y chats. Un rol sin vinculación no ve mensajes. No se usan parámetros enviados por la IA para asignar el perfil.
+The schema ties the WhatsApp account to a stable identifier. Each service connection is associated with an account and a function through `session_user`. A reader queries only permitted chats. A receiver inserts only into chats with capture enabled. The composite foreign key prevents accounts and chats from being mixed. A role with no link sees no messages. No parameters sent by the AI are used to assign the profile.
 
-El servicio debe seleccionar las credenciales de lectura a partir del permiso OAuth verificado. Las conexiones de distintos usuarios de base de datos no se pueden intercambiar. El presupuesto de conexiones debe incluir lectores, receptores y administración. Mantén un límite global, tiempos de espera y liberación de conexiones ociosas. Al dar de baja un perfil, elimina los vínculos y cierra sus conexiones antes de rotar los secretos. No reutilices nombres de roles de cuentas anteriores.
+The service must select the read credentials from the verified OAuth permission. Connections of different database users are not interchangeable. The connection budget must include readers, receivers and administration. Keep a global limit, timeouts and release of idle connections. When removing a profile, delete the links and close its connections before rotating the secrets. Do not reuse role names from earlier accounts.
 
-Una aplicación que custodia todas las credenciales podría acceder a varios perfiles en caso de compromiso. El administrador del host también puede leer el contenido. Si se requiere confidencialidad frente a ese administrador, hay que replantear dónde se ejecuta la captura y quién controla las claves antes de migrar.
+An application that holds all the credentials could access several profiles if compromised. The host administrator can also read the content. If confidentiality from that administrator is required, you have to rethink where capture runs and who controls the keys before migrating.
 
-## Cambios prioritarios antes de incorporar usuarios
+## Priority changes before adding users
 
-| Área | Trabajo propuesto | Criterio de aceptación |
+| Area | Proposed work | Acceptance criterion |
 | --- | --- | --- |
-| Acceso de usuarios | Invitaciones privadas, autenticación individual, segundo factor, recuperación y cierre de sesiones. Panel móvil separado del MCP | Cada titular vincula su teléfono, elige chats y retira permisos sin entrar en la VM |
-| Privacidad | Captura y acceso MCP separados, denegación inicial, caducidad de mensajes y borrado por cuenta | Revocar oculta el historial y una restauración antigua no resucita permisos ni datos eliminados |
-| Credenciales | Separar el almacén OAuth del archivo y las credenciales de WhatsApp. Mantener inicialmente la sesión de cada receptor en su propio directorio privado | El lector no monta sesiones ni tiene privilegios de migración. El receptor dispone únicamente de su identidad y destino |
-| Recepción | Usar escrituras asíncronas con límites, deduplicación, reintentos y control de desconexiones. Probar qué ocurre si la base deja de responder | Una caída se detecta, no mezcla cuentas y los huecos conocidos se comunican al titular |
-| Calidad de consulta | Instantes en UTC, zona horaria por titular, orden y paginación estables, índices por fecha y chat, búsqueda con y sin acentos | Las seis herramientas conservan su comportamiento, incluidos mensajes largos, cambios de hora y consultas limitadas |
-| Operación | Arranque persistente, reinicio de receptores con espera progresiva, comprobaciones de disponibilidad y alertas | Reiniciar la VM recupera el servicio. Se detectan túnel caído, sesión inválida, espacio insuficiente y copias atrasadas |
-| Observabilidad | Registrar eventos de autorización y estado con identificadores internos. Omitir texto, JID, QR, consultas completas y tokens | Revisar registros durante fallos y comprobar que no contienen datos privados |
-| Continuidad | Copias automáticas cifradas fuera de la VM, clave por separado, restauraciones periódicas en otra máquina | Documentar y medir la pérdida máxima de datos y el tiempo de recuperación. Validar permisos antes de reabrir el túnel |
-| Entrega | Imágenes versionadas, pruebas automáticas por cambio, entorno de ensayo y actualización reversible | Desplegar desde cero con el paquete de código y una copia de confianza. Mantener un procedimiento de vuelta atrás |
+| User access | Private invitations, individual authentication, second factor, recovery and closing sessions. Mobile panel separate from the MCP | Each owner links their phone, chooses chats and removes permissions without logging in to the server |
+| Privacy | Separate capture and MCP access, initial denial, message expiry and deletion per account | Revoking hides the history, and an old restore does not resurrect deleted permissions or data |
+| Credentials | Separate the OAuth store from the archive and the WhatsApp credentials. Initially keep each receiver's session in its own private directory | The reader does not mount sessions or have migration privileges. The receiver has only its identity and destination |
+| Reception | Use asynchronous writes with limits, deduplication, retries and disconnection control. Test what happens if the database stops responding | An outage is detected, does not mix accounts, and known gaps are communicated to the owner |
+| Query quality | Instants in UTC, time zone per owner, stable order and pagination, indexes by date and chat, search with and without accents | The six tools keep their behavior, including long messages, clock changes and limited queries |
+| Operation | Persistent startup, receiver restart with progressive waiting, availability checks and alerts | Restarting the server recovers the service. A fallen tunnel, invalid session, insufficient space and late backups are detected |
+| Observability | Log authorization and status events with internal identifiers. Omit text, JIDs, QR codes, full queries and tokens | Review logs during failures and check that they contain no private data |
+| Continuity | Automatic encrypted backups off the server, separate key, periodic restores on another machine | Document and measure the maximum data loss and the recovery time. Validate permissions before reopening the tunnel |
+| Delivery | Versioned images, automatic tests per change, a staging environment and reversible updates | Deploy from scratch with the code package and a trusted backup. Maintain a rollback procedure |
 
-La VM de desarrollo tiene unos 40 GiB libres en la partición del proyecto en el momento de la revisión. El uso del disco es compartido con otros procesos. El arranque persistente del usuario sigue pendiente. La [biblioteca Baileys](https://github.com/WhiskeySockets/Baileys) es una integración no oficial y requiere un piloto real con cuentas voluntarias. No se puede prometer un historial completo. El túnel con nombre estabiliza la dirección, pero una VM única sigue siendo un punto de fallo.
+At the time of the review, the development server had about 40 GiB free on the project partition. Disk use is shared with other processes. Persistent user startup was still pending. The [Baileys library](https://github.com/WhiskeySockets/Baileys) is an unofficial integration and requires a real pilot with volunteer accounts. A complete history cannot be promised. The named tunnel stabilizes the address, but a single server is still a single point of failure.
 
-## Secuencia de migración propuesta
+## Proposed migration sequence
 
-1. Confirmar el tipo de usuarios, el control de claves y las reglas de acceso y conservación. Separar las identidades de personas, números de WhatsApp y permisos por aplicación.
-2. Preparar el contenedor PostgreSQL sin puerto público, el aprovisionamiento de roles, la gestión de secretos y el servicio de administración. Separar las tablas OAuth de los mensajes y exigir nuevas autorizaciones tras la migración.
-3. Implementar los adaptadores asíncronos del receptor y del MCP. Mantener las credenciales de Baileys aisladas. Probar la cadena OAuth → herramienta → PostgreSQL y el aislamiento de conexiones reutilizadas.
-4. Ensayar una importación verificable de los archivos existentes con comparación de recuentos, alias, identificadores, horas y permisos. Los datos históricos actuales usan hora local sin desplazamiento UTC. Registrar posibles ambigüedades en los cambios de hora.
-5. Hacer una copia cifrada, detener los escritores, importar y validar en privado. Mantener los originales intactos. Si se vuelve a la versión anterior después de reabrir la captura, reconciliar primero los mensajes nuevos y las revocaciones.
-6. Comprobar una restauración completa en otra VM y reiniciar el servicio. Habilitar primero un número y luego un grupo pequeño. Medir memoria, conexiones, espacio, latencia y desconexiones antes de ampliar.
+1. Confirm the type of users, control of the keys, and the access and retention rules. Separate the identities of people, WhatsApp numbers and permissions per application.
+2. Prepare the PostgreSQL container with no public port, role provisioning, secret management and the administration service. Separate the OAuth tables from the messages and require new authorizations after the migration.
+3. Implement the asynchronous adapters of the receiver and the MCP. Keep the Baileys credentials isolated. Test the OAuth → tool → PostgreSQL chain and the isolation of reused connections.
+4. Rehearse a verifiable import of the existing archives, comparing counts, aliases, identifiers, times and permissions. The current historical data uses local time without a UTC offset. Record possible ambiguities at clock changes.
+5. Make an encrypted backup, stop the writers, import and validate privately. Keep the originals intact. If you return to the previous version after reopening capture, first reconcile the new messages and revocations.
+6. Check a complete restore on another server and restart the service. Enable one number first and then a small group. Measure memory, connections, space, latency and disconnections before expanding.
 
-Las [opciones de copia de PostgreSQL](https://www.postgresql.org/docs/18/backup.html) permiten elegir entre volcados periódicos y recuperación continua según la pérdida de datos tolerable. La disponibilidad del archivo y la recepción en tiempo real se deben evaluar por separado.
+The [PostgreSQL backup options](https://www.postgresql.org/docs/18/backup.html) let you choose between periodic dumps and continuous recovery according to the data loss you can tolerate. The availability of the archive and real-time reception must be evaluated separately.

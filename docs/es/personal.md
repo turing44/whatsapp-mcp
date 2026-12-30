@@ -1,6 +1,8 @@
 # Modo personal y demo
 
-> Guía de `./wa`, la variante de un solo usuario con SQLite. Para varias personas consulta [Producción](PRODUCCION.md). Vuelve al [README](README.md) para la visión general.
+[English](../personal.md) · **Español**
+
+> Guía de `./wa`, la variante de un solo usuario con SQLite. Para varias personas consulta [Producción](produccion.md). Vuelve al [README](README.md) para la visión general.
 
 `./wa` tiene su propio directorio de datos y su propio procedimiento de copia.
 

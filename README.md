@@ -1,52 +1,54 @@
 # whatsapp-mcp
 
-Archivo de WhatsApp autoalojado que puedes consultar desde ChatGPT, Claude o Codex mediante [MCP](https://modelcontextprotocol.io). Guarda el texto de tus chats en tu propio servidor y ofrece al asistente herramientas de **solo lectura** para resumir, buscar y encontrar mensajes pendientes de contestar.
+**English** · [Español](docs/es/README.md)
 
-*Self-hosted WhatsApp archive with a read-only MCP server for ChatGPT, Claude and Codex. Documentation is in Spanish.*
+A self-hosted WhatsApp archive you can query from ChatGPT, Claude or Codex through [MCP](https://modelcontextprotocol.io). It stores the text of your chats on your own server and gives the assistant **read-only** tools to summarize, search and find messages you still need to answer.
 
 > [!WARNING]
-> Proyecto independiente, sin relación con WhatsApp ni Meta. La vinculación por QR usa [Baileys](https://github.com/WhiskeySockets/Baileys), un cliente no oficial. [WhatsApp advierte](https://faq.whatsapp.com/1217634902127718/) de que estos clientes infringen sus condiciones y pueden ocasionar el bloqueo de la cuenta. Valora el riesgo antes de vincular un número importante.
+> This is an independent project, not affiliated with WhatsApp or Meta. QR linking uses [Baileys](https://github.com/WhiskeySockets/Baileys), an unofficial client. [WhatsApp warns](https://faq.whatsapp.com/1217634902127718/) that such clients violate its terms and can get an account banned. Weigh the risk before linking a number you depend on.
 
-## Qué permite hacer
+## What you can ask
 
-- «Resume mis WhatsApps de hoy por conversación y señala lo urgente».
-- «¿A quién me falta contestar?»
-- «Busca en qué chat hablamos del presupuesto este mes».
+- "Summarize today's WhatsApp messages by conversation and flag anything urgent."
+- "Who am I still supposed to reply to?"
+- "Which chat did we discuss the budget in this month?"
 
-El servidor no ofrece herramientas para enviar mensajes, no llama a ninguna API de IA y no genera resúmenes. Los redacta el asistente con los mensajes que consulta.
+The server has no tools for sending messages, calls no AI API and writes no summaries. The assistant writes them from the messages it reads.
 
-## Cómo funciona
+## How it works
 
 ```mermaid
 flowchart LR
-  T[Teléfono] -->|QR o código| P[Receptor Baileys]
-  P -->|cola SQLite| W[Web, OAuth y MCP]
+  T[Phone] -->|QR or pairing code| P[Baileys receiver]
+  P -->|SQLite queue| W[Web, OAuth and MCP]
   W <--> D[(PostgreSQL)]
-  A[ChatGPT, Claude...] -->|HTTPS y OAuth| C[Túnel de Cloudflare]
+  A[ChatGPT, Claude...] -->|HTTPS and OAuth| C[Cloudflare Tunnel]
   C --> W
-  D --> B[Copias cifradas con age]
+  D --> B[Backups encrypted with age]
 ```
 
-1. **Vinculación.** Cada persona invitada vincula su número como un dispositivo más de WhatsApp.
-2. **Recepción.** El receptor normaliza los mensajes de texto y los guarda en una cola local hasta que PostgreSQL confirma la escritura.
-3. **Archivo.** PostgreSQL separa los números con roles y políticas por fila. La conservación inicial es de 90 días y se puede ajustar.
-4. **Consulta.** El asistente obtiene por OAuth un permiso de lectura para un número. El titular puede ocultar contactos y revocar el acceso desde el panel.
+1. **Linking.** Each invited person links their number as one more WhatsApp device.
+2. **Receiving.** The receiver normalizes text messages and keeps them in a local queue until PostgreSQL confirms the write.
+3. **Archiving.** PostgreSQL separates numbers with roles and row-level policies. Messages are kept for 90 days by default, and this is adjustable.
+4. **Querying.** The assistant obtains read permission for one number through OAuth. The owner can hide contacts and revoke access from the web panel.
 
-Este es el modo de producción. Hay más detalle en [Arquitectura](PRODUCCION.md#arquitectura).
+This describes production mode. See [Architecture](docs/production.md#architecture) for details.
 
-## Elegir un modo
+## Choose a mode
 
-| Modo | Comando | Para qué sirve | Guía |
+| Mode | Command | Use it for | Guide |
 | --- | --- | --- | --- |
-| Personal | `./wa` | Una persona, SQLite, importación de TXT, demo y Drive opcional | [PERSONAL.md](PERSONAL.md) |
-| Producción | `./prod` | Varias personas, PostgreSQL, panel web, invitaciones y copias cifradas | [PRODUCCION.md](PRODUCCION.md) |
-| Familiar 0.3 | `./familia` | Versión anterior con SQLite, para instalaciones existentes | [FAMILIA.md](FAMILIA.md) |
+| Personal | `./wa` | One person, SQLite, TXT import, a demo and optional Google Drive | [personal.md](docs/personal.md) |
+| Production | `./prod` | Several people, PostgreSQL, web panel, invitations and encrypted backups | [production.md](docs/production.md) |
+| Family 0.3 | `./familia` | Earlier SQLite version, for existing installations | [family.md](docs/family.md) |
 
-Los modos son independientes y no comparten datos.
+The modes are independent and share no data.
 
-## Probarlo con datos ficticios
+**The command line, web panel and MCP tool descriptions are in Spanish.** The English guides quote the Spanish labels and explain them. The assistant can answer in any language.
 
-Necesitas Linux, Node.js 24, npm, Bash y flock. No hace falta vincular un teléfono. Las unidades de systemd y las guías suponen la ruta `~/whatsapp-drive`.
+## Try it with made-up data
+
+You need Linux, Node.js 24, npm, Bash and flock. You do not need to link a phone. The systemd units and the guides assume the path `~/whatsapp-drive`.
 
 ```bash
 git clone https://github.com/turing44/whatsapp-mcp.git ~/whatsapp-drive
@@ -56,57 +58,58 @@ npm ci --ignore-scripts
 ./wa demo
 ```
 
-Para probar la demo desde Codex:
+To try the demo from Codex:
 
 ```bash
 codex mcp add whatsapp-demo -- "$PWD/wa" mcp --demo
 ```
 
-Para probarla desde ChatGPT o Claude, sigue la [guía de la demo remota](PERSONAL.md#probar-el-mcp-desde-el-móvil-sin-vincular-whatsapp).
+To try it from ChatGPT or Claude, follow the [remote demo guide](docs/personal.md#try-the-mcp-from-your-phone-without-linking-whatsapp).
 
-## Herramientas MCP
+## MCP tools
 
-| Herramienta | Resultado |
+| Tool | Result |
 | --- | --- |
-| `get_digest` | Mensajes de un periodo agrupados por chat y fecha, para resumir. Solo en producción |
-| `list_chats` | Chats autorizados y última actividad |
-| `get_messages` | Mensajes de un chat entre dos fechas |
-| `search_messages` | Búsqueda literal, sin distinguir mayúsculas ni tildes |
-| `get_message_part` | Continuación de un mensaje largo |
-| `get_pending_replies` | Estimación de chats pendientes de contestar |
-| `get_status` | Fecha local y estado del archivo |
+| `get_digest` | Messages from a period grouped by chat and date, for summaries. Production only |
+| `list_chats` | Authorized chats and their latest activity |
+| `get_messages` | Messages from one chat between two dates |
+| `search_messages` | Literal search that ignores case and accents |
+| `get_message_part` | The rest of a long message |
+| `get_pending_replies` | An estimate of chats waiting for your reply |
+| `get_status` | Local date and archive status |
 
-## Privacidad y límites
+## Privacy and limits
 
-- El texto archivado queda **fuera del cifrado de extremo a extremo** de WhatsApp. Quien administra el servidor puede leerlo.
-- En producción, un administrador puede autorizarse a consultar las cuentas activas de otros titulares. Se avisa antes de vincular y queda registrado.
-- El asistente recibe los mensajes que consulta, y Cloudflare termina la conexión HTTPS si usas su túnel.
-- Los chats contienen datos de otras personas. Respeta sus expectativas y la normativa que te corresponda.
-- Los mensajes pueden incluir instrucciones maliciosas para el asistente. Trátalos como datos y ten cuidado al combinar este conector con herramientas que realizan acciones.
-- No se archivan multimedia, estados ni canales. Puede haber huecos por desconexiones.
+- Archived text is **outside WhatsApp's end-to-end encryption**. Whoever administers the server can read it.
+- In production, an administrator can authorize themselves to query other owners' active accounts. Owners are told before linking, and it is logged.
+- The assistant receives the messages it queries. Cloudflare terminates the HTTPS connection if you use its tunnel.
+- Chats contain other people's data. Respect their expectations and the laws that apply to you.
+- Messages can contain malicious instructions aimed at the assistant. Treat them as data, and be careful when combining this connector with tools that take actions.
+- Media, statuses and channels are not archived. Disconnections can leave gaps.
 
-No publiques `private/`, `family-data/`, `production-data/`, copias, códigos QR ni registros con mensajes. Tampoco los adjuntes en una incidencia.
+Never publish `private/`, `family-data/`, `production-data/`, backups, QR codes or logs containing messages, and never attach them to an issue.
 
-## Desarrollo
+## Development
 
 ```bash
-npm test               # Pruebas locales
-npm run test:storage   # PostgreSQL temporal, requiere Podman
+npm test               # Local tests
+npm run test:storage   # Temporary PostgreSQL, requires Podman
 ```
 
-El resto de ensayos está en [Pruebas y código](PRODUCCION.md#pruebas-y-código).
+The other test suites are described in [Tests and code](docs/production.md#tests-and-code). Instructions for coding agents are in [AGENTS.md](AGENTS.md).
 
-| Ruta | Contenido |
+| Path | Contents |
 | --- | --- |
-| `src/` | Modo personal: archivo, importación, Drive y captura |
-| `src/mcp/` | Servidor MCP y OAuth de los modos con SQLite |
-| `src/production/` | Panel, identidad, OAuth, MCP y puente de producción |
-| `src/providers/` | [Adaptador de WhatsApp](src/providers/README.md) sustituible |
-| `db/postgres/` | Migraciones y [diseño de la base](db/postgres/README.md) |
-| `scripts/`, `test/` | Operación, servicios y pruebas |
+| `src/` | Personal mode: archive, import, Drive and capture |
+| `src/mcp/` | MCP server and OAuth for the SQLite modes |
+| `src/production/` | Production panel, identity, OAuth, MCP and bridge |
+| `src/providers/` | Replaceable [WhatsApp adapter](src/providers/README.md) |
+| `db/postgres/` | Migrations and [database design](db/postgres/README.md) |
+| `scripts/`, `test/` | Operations, services and tests |
+| `docs/`, `docs/es/` | Documentation in English and Spanish |
 
-Consulta también los [cambios de la versión 0.5](CAMBIOS-0.5.md).
+See also the [changes in version 0.5](docs/changes-0.5.md).
 
-## Licencia
+## License
 
-[MIT](LICENSE). Las dependencias conservan sus propias licencias.
+[MIT](LICENSE). Dependencies keep their own licenses.

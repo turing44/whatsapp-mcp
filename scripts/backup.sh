@@ -18,7 +18,7 @@ else
 fi
 tar -czf - --exclude='private/.*lock' --exclude='private/mcp/.*' --exclude='private/mcp/demo-auth.sqlite*' \
     --exclude='private/.demo-*' --exclude='private/export' --exclude='*.tmp' \
-    .gitignore .dockerignore Dockerfile Dockerfile.migration compose.yaml compose.family.yaml familia FAMILIA.md package.json package-lock.json config.example.json README.md PERSONAL.md LICENSE wa src test scripts private |
+    .gitignore .dockerignore Dockerfile Dockerfile.migration compose.yaml compose.family.yaml familia package.json package-lock.json config.example.json README.md AGENTS.md LICENSE docs wa src test scripts private |
     gpg "${options[@]}" --symmetric --cipher-algo AES256 --output "$file.part"
 mv --no-clobber "$file.part" "$file"
 [[ ! -e "$file.part" ]]

@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 work=$(mktemp -d)
 export GNUPGHOME="$work/gnupg"
 mkdir "$GNUPGHOME" "$work/source"
-cp -r .gitignore .dockerignore Dockerfile Dockerfile.migration compose.yaml compose.family.yaml familia FAMILIA.md package*.json config.example.json wa README.md PERSONAL.md LICENSE src scripts test "$work/source/"
+cp -r .gitignore .dockerignore Dockerfile Dockerfile.migration compose.yaml compose.family.yaml familia package*.json config.example.json wa README.md AGENTS.md LICENSE docs src scripts test "$work/source/"
 ln -s "$PWD/node_modules" "$work/source/node_modules"
 cd "$work/source"
 ./wa init

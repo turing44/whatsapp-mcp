@@ -1,7 +1,7 @@
 {
   "name": "whatsapp-drive",
   "version": "0.5.0",
-  "description": "Archivo de WhatsApp autoalojado y consultable en solo lectura desde ChatGPT, Claude o Codex mediante MCP",
+  "description": "Self-hosted WhatsApp archive with a read-only MCP server for ChatGPT, Claude and Codex",
   "license": "MIT",
   "repository": {
     "type": "git",

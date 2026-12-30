@@ -1,5 +1,7 @@
 # WhatsApp familiar por MCP
 
+[English](../family.md) · **Español**
+
 Todos usan **https://wa.example.com/mcp** en sus propias cuentas de ChatGPT o Claude. Un túnel de Cloudflare entrega las peticiones a un MCP común. El código de autorización asigna un perfil al permiso OAuth. La IA no recibe un selector de perfiles. Cada número tiene su propio receptor, sesión y archivo SQLite.
 
 ## Qué puede leer cada parte
