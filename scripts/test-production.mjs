@@ -216,7 +216,7 @@ try {
     fetch: loopbackFetch, requestInit: { headers: { Authorization: 'Bearer ' + access_token } }
   }))
   const { tools } = await mcp.listTools()
-  assert.equal(tools.length, 6)
+  assert.equal(tools.length, 7)
   assert.ok(tools.every(tool => tool.annotations?.readOnlyHint === true && tool.annotations.destructiveHint === false))
   const day = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Dublin' }).format(new Date(sentAt * 1000))
   const result = await mcp.callTool({ name: 'search_messages', arguments: { from: day, to: day, query: 'comida' } })
@@ -225,6 +225,13 @@ try {
   assert.equal(results.length, 1)
   assert.equal(results[0].text, message.text)
   assert.equal(results[0].deleted, true)
+
+  const digest = async () => {
+    const response = await mcp.callTool({ name:'get_digest', arguments:{ from:day, to:day } })
+    assert.equal(response.isError, undefined)
+    return JSON.parse(response.content[0].text)
+  }
+  assert.equal((await digest()).results[0].days[day][0][2], message.text)
 
   stage = 'agenda del titular'
   await page.goto(origin)
@@ -254,6 +261,7 @@ try {
   assert.equal(await contact.isChecked(), false)
   const hidden = await mcp.callTool({ name: 'search_messages', arguments: { from: day, to: day, query: 'comida' } })
   assert.deepEqual(JSON.parse(hidden.content[0].text).results, [])
+  assert.equal((await digest()).count, 0)
   await contact.check()
   await page.getByRole('button', { name: /Guardar cambios/ }).click()
   await page.waitForLoadState()

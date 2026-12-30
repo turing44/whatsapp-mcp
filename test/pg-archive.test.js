@@ -7,7 +7,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { createArchive } from '../src/production/archive.js'
 
-test('Archivo PostgreSQL con roles de cuenta, borrado, caducidad y las seis herramientas MCP', {
+test('Archivo PostgreSQL con roles de cuenta, borrado, caducidad y las siete herramientas MCP', {
   skip: process.env.WA_PG_ARCHIVE_TEST !== 'temporary-container'
 }, async t => {
   // Ejecutar únicamente con un PostgreSQL efímero y una base vacía.
@@ -62,7 +62,7 @@ test('Archivo PostgreSQL con roles de cuenta, borrado, caducidad y las seis herr
     return JSON.parse(result.content[0].text)
   }
   const [ours, theirs] = await Promise.all(['alicia', 'invitada'].map(profile => connect(profile)))
-  assert.equal((await ours.listTools()).tools.length, 6)
+  assert.equal((await ours.listTools()).tools.length, 7)
   assert.equal((await call(ours, 'get_status', {})).authorized_chats, 2)
   const { results: chats } = await call(ours, 'list_chats', {})
   const group = chats.find(row => row.is_group)
@@ -83,6 +83,70 @@ test('Archivo PostgreSQL con roles de cuenta, borrado, caducidad y las seis herr
   assert.notEqual(other.chat, first.chat)
   const denied = await theirs.callTool({ name: 'get_message_part', arguments: { chat: first.chat, id: first.id } })
   assert.equal(denied.isError, true)
+
+  await t.test('Lectura en bloque por fecha, tipo y nombre sin mezclar homónimos', async () => {
+    const all = await call(ours, 'get_digest', dateRange)
+    assert.equal(all.count, 3)
+    assert.equal(all.results.length, 2)
+    assert.equal(all.next_cursor, null)
+    const only = await call(ours, 'get_digest', {...dateRange, name:'equípo'})
+    assert.equal(only.count, 2)
+    const [chat] = only.results
+    assert.equal(chat.chat, group.chat)
+    assert.equal(chat.is_group, true)
+    const long = chat.days[first.day].find(m => m[3]?.id === first.id)
+    assert.equal(long[3].deleted,true)
+    assert.equal(long[3].next_start,1600)
+    assert.equal(long[2],first.text)
+    assert.equal(chat.authors[long[1]].author_id,first.author_id)
+    assert.equal((await call(ours,'get_digest',{kind:'direct',...dateRange})).count,1)
+    assert.equal((await call(ours,'get_digest',{period:'last_7_days'})).count,4)
+    for (const args of [{from:dateRange.from}, {period:'today',...dateRange}, {name:'desconocido'}, {name:'Equipo',chat:group.chat}, {contact:'Equipo'}])
+      assert.ok((await ours.callTool({name:'get_digest',arguments:args})).isError)
+    const profile='digest'
+    await archive.provision(profile)
+    const client=await connect(profile)
+    for (const chatId of ['uno','dos']) {
+      await archive.ingest(profile,{...base,chatId,chatName:'Álex',sender:chatId,isGroup:false,text:'ejemplo'})
+    }
+    const ambiguous=await call(client,'get_digest',{name:'alex'})
+    assert.equal(ambiguous.choices.length,2)
+    assert.equal(ambiguous.results,undefined)
+    assert.equal((await call(client,'get_digest',{...dateRange,chat:ambiguous.choices[0].chat})).count,1)
+  })
+
+  await t.test('Páginas compactas limitadas por bytes, cursor estable y aislado por perfil y filtros', async () => {
+    const profile='digest-pages'
+    await archive.provision(profile)
+    const client=await connect(profile)
+    const messages=[]
+    for(let i=0;i<32;i++) {
+      const text='☕'.repeat(1100)+i
+      messages.push(text)
+      await archive.ingest(profile,{...base,id:'row'+i,sentAt:now-50+i,text,sender:i%2?null:'888@lid'})
+    }
+    const initial=await call(client,'get_digest',dateRange)
+    assert.ok(initial.count>0 && initial.count<messages.length)
+    const change={...dateRange,cursor:initial.next_cursor}
+    assert.ok((await client.callTool({name:'get_digest',arguments:{...change,kind:'group'}})).isError)
+    assert.ok((await theirs.callTool({name:'get_digest',arguments:change})).isError)
+    await archive.ingest(profile,{...base,id:'late',text:'Posterior'})
+    const seen=[]
+    let page=initial
+    while(true) {
+      assert.ok(Buffer.byteLength(JSON.stringify(page.results))<=24576)
+      const [chat]=page.results
+      for(const [time,author,text] of Object.values(chat.days).flat()) {
+        assert.match(time,/^\d{2}:\d{2}:\d{2}$/)
+        assert.equal(chat.authors[author].from_me,Boolean(seen.length%2))
+        seen.push(text)
+      }
+      if (!page.next_cursor) break
+      assert.ok(seen.length<messages.length)
+      page=await call(client,'get_digest',{...dateRange,cursor:page.next_cursor})
+    }
+    assert.deepEqual(seen,messages)
+  })
 
   await t.test('Los nombres de agenda prevalecen por titular, también antes de la equivalencia y tras reiniciar', async () => {
     const a = 'agenda-a', b = 'agenda-b'
@@ -149,6 +213,10 @@ test('Archivo PostgreSQL con roles de cuenta, borrado, caducidad y las seis herr
     await archive.ingest(profile,{...direct,chatId:pn,sender:pn,id:'nuevo'})
     await archive.ingest(profile,{...incoming,id:'posterior'})
     assert.equal((await call(client,'get_status',{})).authorized_chats,1)
+    const digest=await call(client,'get_digest',dateRange)
+    assert.equal(digest.count,1)
+    assert.doesNotMatch(JSON.stringify(digest),/Familiar|privad/)
+    assert.ok((await client.callTool({name:'get_digest',arguments:{name:'Familiar'}})).isError)
     assert.equal((await call(client,'list_chats',{})).results[0].messages,1)
     assert.deepEqual((await call(client,'search_messages',{...dateRange,query:'privad'})).results,[])
     assert.deepEqual((await call(client,'get_messages',{...dateRange,chat:group.alias})).results.map(r=>r.text),['permitido'])

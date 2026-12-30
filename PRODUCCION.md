@@ -38,6 +38,15 @@ En el navegador de autorización, deja marcada **Mantener la conexión** si quie
 
 Las autorizaciones anteriores conservan sus límites. Si aparece **Sin renovación**, vuelve a autorizar el conector en ChatGPT y mantén la casilla marcada. Esto no requiere otro QR de WhatsApp. El servidor admite clientes registrados con `refresh_token` aunque solo pidan `whatsapp.read`. El cliente tiene que guardar y utilizar la credencial emitida. Si vuelve a pedir acceso, comprueba el panel y consulta la [guía de OpenAI sobre renovación](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt).
 
+## Consultas para resumir conversaciones
+
+Para resumir el día prueba «Usa get_digest para resumir mis WhatsApps de hoy por conversación y señalar lo urgente». En [ChatGPT web](https://chatgpt.com/) abre la conexión y pulsa **Actualizar** o **Refresh** para que detecte la herramienta. Comprueba que aparece `get_digest` e inicia una conversación nueva. Consulta la [guía de actualización de OpenAI](https://developers.openai.com/apps-sdk/deploy/connect-chatgpt/#refresh-metadata).
+
+- `get_digest` reúne el texto de los chats permitidos en una sola consulta paginada. ChatGPT o Claude redactan el resumen. No se contrata otra API ni se guardan resúmenes o resultados en caché.
+- Sin opciones utiliza el día actual del perfil. Admite `period` con `today`, `yesterday` o `last_7_days`. También admite `from` y `to` juntos, hasta 31 días inclusivos. Para limitar la lectura usa `kind` con `direct` o `group`, o indica un solo chat mediante `chat` o `name`. El nombre se busca sin distinguir tildes o mayúsculas y se prefiere la coincidencia exacta. Si hay varias candidatas se devuelven opciones sin texto para que elijas el chat.
+- Cada página agrupa hasta 250 mensajes y limita los bloques a 24 KiB antes de añadir los metadatos. Cada chat tiene su propio directorio de autores por página. Para comparar autores entre páginas usa `author_id` dentro del mismo chat. Sigue `next_cursor` con los mismos filtros y recupera las continuaciones de mensajes largos con `get_message_part`. Se mantienen las advertencias de cobertura del archivo.
+- Para localizar una frase usa `search_messages`. Para pendientes usa directamente `get_pending_replies`. Las herramientas anteriores siguen disponibles y las consultas paginadas devuelven por defecto hasta 50 registros.
+
 ## Acceso a contactos
 
 En **Mis cuentas → Acceso a contactos** busca un nombre o filtra por tipo, desmarca las entradas que quieras ocultar y pulsa **Guardar cambios**. Todos los contactos nuevos se permiten por defecto. El filtro **Sin acceso** permite revisar y revertir la selección. Los cambios se aplican en PostgreSQL desde la siguiente consulta, para todos los clientes y administradores MCP de ese perfil. Solo el titular puede modificar las excepciones. El cambio invalida los cursores de paginación anteriores y mantiene las autorizaciones.
@@ -67,7 +76,7 @@ El MCP da prioridad al nombre que guardaste en tu agenda cuando WhatsApp lo comp
 
 | Contenedor | Responsabilidad y acceso |
 | --- | --- |
-| `wa-prod-web` | Panel, identidad, OAuth, seis herramientas MCP y persistencia de eventos. No monta las sesiones de WhatsApp |
+| `wa-prod-web` | Panel, identidad, OAuth, siete herramientas MCP y persistencia de eventos. No monta las sesiones de WhatsApp |
 | `wa-prod-provider` | Puente local y adaptador de WhatsApp. Sesión y cola SQLite por número, sin credenciales de PostgreSQL |
 | `wa-prod-db` | PostgreSQL 18 sin escucha TCP. Identidades, archivo, roles por número, permisos por fila, OAuth y auditoría |
 | `wa-prod-backup` | Copia cifrada sin red. Usa una conexión administrativa de base de datos y únicamente el destinatario público de age |
