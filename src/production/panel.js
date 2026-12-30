@@ -1,3 +1,4 @@
+import {accessRoutes,accessScript} from './access.js'
 import {coverageOf} from './receiver.js'
 import {randomBytes} from 'node:crypto'
 import express from 'express'
@@ -20,7 +21,9 @@ export function panel(app,{identity,pool,archive,origin,bridge},auth) {
       if (!document.hidden && !document.querySelector('details[open]') && !['INPUT','BUTTON'].includes(document.activeElement.tagName))
         location.replace(location.href)
     }, 3500)`))
+  app.get('/access.js',(_req,res)=>res.sendFile(accessScript,{lastModified:false}))
   const router=express.Router()
+  router.use('/access',express.urlencoded({extended:false,limit:'512kb',parameterLimit:8,inflate:false}))
   router.use(express.urlencoded({extended:false,limit:'5kb',inflate:false}))
   router.use(async(req,res,next)=>{
     const posted=req.method==='POST'
@@ -43,12 +46,21 @@ export function panel(app,{identity,pool,archive,origin,bridge},auth) {
   })
   router.get(['/','/connect'],async(req,res)=>{
     const {actor,csrf,make,ticket,pending}=req.ctx
-    const duration=pending?.params.scopes.includes('offline_access')
-      ?'La aplicación podrá renovar el acceso durante un máximo de 30 días desde tu autorización.'
+    const duration=pending?.canRenew
+      ?'Si mantienes la conexión, la aplicación puede renovar el acceso automáticamente. El permiso caduca tras 30 días sin renovar. Puedes revocarlo cuando quieras. Si desmarcas la casilla, el acceso dura una hora.'
       :'El permiso durará hasta una hora y no se podrá renovar.'
+    const renew=pending?.canRenew?'<label><input type="checkbox" name="renew" value="yes" checked>Mantener la conexión</label>':''
     const target=pending?new URL(pending.params.redirectUri).host:''
     const {rows}=await pool.query(`SELECT l.*,u.email FROM wa_control.links l JOIN wa_identity.users u ON l.owner_id=u.id
       WHERE u.disabled_at IS NULL AND (l.owner_id=$1 OR ($2 AND l.linked)) ORDER BY (l.owner_id=$1) DESC,l.created_at`,[actor.id,actor.isAdmin])
+    const sessions=target?[]:(await pool.query(`SELECT g.profile,g.redirect_uri,g.rolling,g.expires_at,
+      (SELECT max(o.spent_at) FROM wa_control.oauth o WHERE o.grant_id=g.id AND o.kind='refresh') AS refreshed,
+      EXISTS (SELECT FROM wa_control.oauth o WHERE o.grant_id=g.id AND o.kind='refresh'
+        AND o.spent_at IS NULL AND o.expires>now()) AS renewable
+      FROM wa_control.oauth_grants g WHERE g.actor=$1 AND g.revoked_at IS NULL AND g.expires_at>now()
+      AND EXISTS (SELECT FROM wa_control.oauth o WHERE o.grant_id=g.id AND o.kind IN ('access','refresh')
+        AND o.spent_at IS NULL AND o.expires>now()) ORDER BY g.granted_at DESC`,[actor.id])).rows
+    const stamp=d=>d.toISOString().slice(0,16).replace('T',' ')+' UTC'
     const cards=await Promise.all(rows.map(async l=>{
       const owned=actor.id===l.owner_id
       const receiver=owned && l.enabled ? await bridge('status',l.profile).catch(()=>null):null
@@ -62,13 +74,19 @@ export function panel(app,{identity,pool,archive,origin,bridge},auth) {
       ].join(''):''
       const controls=(path,body)=>make(path,l.profile,body)
       const grant=target && l.linked && l.enabled?
-        controls('/approve',`<button>Autorizar lectura en ${html(target)}</button>`):''
+        controls('/approve',renew+`<button>Autorizar lectura en ${html(target)}</button>`):''
+      const connections=sessions.filter(s=>s.profile===l.profile).map(s=>
+        '<p><b>'+html(new URL(s.redirect_uri).host)+'</b> · '+
+        (s.renewable?(s.rolling?'Renovación automática':'Renovación limitada'):'Sin renovación')+
+        '<small style="display:block">'+(s.refreshed?'Última renovación '+stamp(s.refreshed)+'<br>':'')+
+        (s.rolling?'Caduca sin renovar el ':'Caduca el ')+stamp(s.expires_at)+'</small></p>').join('')
       if(!owned) return `<section class="card"><small>Cuenta administrada · ${html(l.email)}</small><h2>${html(l.label)}</h2>
-        ${grant||'<p class="muted">Para consultar usa tu cliente MCP. El acceso del administrador queda registrado.</p>'}
+        ${connections}${grant||'<p class="muted">Para consultar usa tu cliente MCP. El acceso del administrador queda registrado.</p>'}
         ${controls('/withdraw','<button class="secondary">Revocar accesos MCP</button>')}</section>`
       return `<section class="card"><div class="row"><h2>${html(l.label)}</h2>
         <span class="status">${l.enabled?labels[status]??'Pendiente':'En pausa'}</span></div>
-        ${coverage}${grant}
+        ${coverage}${connections}${grant}
+        ${!target && l.linked?'<a class="button secondary" href="/access?profile='+html(l.profile)+'">Acceso a contactos</a>':''}
         ${!l.enabled?controls('/resume',(l.consent_at?'':notice()+consent)+'<button>Reanudar conexión</button>'):
         (!l.linked || ['offline','qr','error','logged_out'].includes(status))?
           controls('/resume','<button>Vincular WhatsApp</button>'):''}
@@ -90,7 +108,7 @@ export function panel(app,{identity,pool,archive,origin,bridge},auth) {
     const events=await pool.query(`SELECT a.at,a.action,l.label FROM wa_control.audit a JOIN wa_control.links l USING(profile)
       WHERE l.owner_id=$1 AND a.action LIKE 'autorizar%' ORDER BY a.at DESC LIMIT 10`,[actor.id])
     res.send(render('Mis cuentas',`<section class="card"><small>${html(actor.email)}</small><h1>${target?'Conectar con '+html(target):'Mis cuentas'}</h1>
-      ${target?'<p>Autoriza una cuenta para que esta aplicación pueda leer su historial y futuros mensajes, incluidos los marcados como eliminados. No podrá enviar mensajes. '+duration+'</p>':
+      ${target?'<p>Autoriza una cuenta para que esta aplicación pueda leer el historial y los mensajes futuros de los chats permitidos, incluidos los marcados como eliminados. No podrá enviar mensajes. '+duration+'</p>':
         '<code>'+html(origin)+'/mcp</code>'}</section>
       ${!ownCount?'<section class="card">'+pair+'</section>':''}
       ${cards.join('')}
@@ -135,6 +153,7 @@ export function panel(app,{identity,pool,archive,origin,bridge},auth) {
     req.ctx.link=link
     next()
   })
+  accessRoutes(router,pool,fail)
   router.post('/contacts',async(req,res)=>{
     const {link,actor}=req.ctx
     if(actor.id!==link.owner_id || !link.enabled || !link.linked || !link.consent_at)
@@ -227,6 +246,6 @@ export function panel(app,{identity,pool,archive,origin,bridge},auth) {
     }
     res.redirect(303,['resume','restart'].includes(action)?pairUrl(ticket,l.profile):panelUrl(ticket))
   })
-  const paths=new Set(['/','/contacts','/connect','/pair','/pair-code','/invite-user','/link','/approve','/pause','/withdraw','/resume','/restart','/retention'])
+  const paths=new Set(['/','/access','/contacts','/connect','/pair','/pair-code','/invite-user','/link','/approve','/pause','/withdraw','/resume','/restart','/retention'])
   app.use((req,res,next)=>paths.has(req.path)?router(req,res,next):next())
 }

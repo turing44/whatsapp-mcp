@@ -198,7 +198,7 @@ reader_password=$(printf 'c%.0s' {1..43})
 test "$(podman exec -e PGPASSWORD="$reader_password" "$instance" psql -X -Atqw -U "$reader" -d postgres \
   -c 'SELECT count(*) FROM wa.messages')" = 2
 source_id=$(sha256sum "$run_dir/old/config/app/secret")
-manifest='{"version":2,"issued_at":'$(date +%s)',"source_id":"'${source_id%% *}'","users":[{"id":"b8f82c2f-92b0-4ddc-9a9d-e858d2f07a14","disabled":false}],"profiles":[{"profile":"prueba","owner_id":"b8f82c2f-92b0-4ddc-9a9d-e858d2f07a14","days":1,"active":true}]}'
+manifest='{"version":3,"issued_at":'$(date +%s)',"source_id":"'${source_id%% *}'","users":[{"id":"b8f82c2f-92b0-4ddc-9a9d-e858d2f07a14","disabled":false}],"profiles":[{"profile":"prueba","owner_id":"b8f82c2f-92b0-4ddc-9a9d-e858d2f07a14","days":1,"active":true,"excluded":["alias-nuevo"]}]}'
 if { printf '\\set manifest %s\n' "$(printf '%s' "${manifest/${source_id%% *}/wrong}" | base64 -w0)"
      cat scripts/restore-privacy.sql
    } | psql new 2>/dev/null; then exit 1; fi
@@ -211,4 +211,5 @@ test "$(psql new -c 'SELECT retention_days FROM wa.accounts')" = 1
 test "$(psql new -c 'SELECT count(*) FROM wa.messages')" = 1
 test "$(podman exec -e PGPASSWORD="$reader_password" "$instance" psql -X -Atqw -U "$reader" -d postgres \
   -c 'SELECT body FROM wa.messages')" = 'Texto sintético'
+test "$(psql new -c 'SELECT alias FROM wa.mcp_exclusions')" = 'alias-nuevo'
 echo 'Copia interrumpida, reanudación tras commit, cola SQLite, revocaciones, bajas y retención verificadas.'

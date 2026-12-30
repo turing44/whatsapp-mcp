@@ -115,6 +115,60 @@ test('Archivo PostgreSQL con roles de cuenta, borrado, caducidad y las seis herr
     assert.equal((await call(client, 'get_message_part', { chat: chat.chat, id: messages[0].id })).from_me, false)
   })
 
+  await t.test('Exclusiones por titular en todas las herramientas, identidades tardías y nuevas entregas', async () => {
+    const profile = 'exclusiones'
+    await archive.provision(profile)
+    const { rows: [{ id: owner }] } = await admin.query(`INSERT INTO wa_identity.users(email,password_hash)
+      VALUES ('panel@example.test','fake') RETURNING id`)
+    await admin.query("INSERT INTO wa_control.links(profile,owner_id,label) VALUES ($1,$2,'Control')",[profile,owner])
+    const list = async (id=owner) => (await pool.query('SELECT wa.access_list($1,$2) AS result',[profile,id])).rows[0].result
+    const change = async (version,allow,hide,id=owner) => (await pool.query(
+      'SELECT wa.change_access($1,$2,$3,$4,$5) AS ok',[profile,id,version,allow,hide])).rows[0].ok
+    const lid='555@lid', pn='44222@s.whatsapp.net'
+    const incoming = { ...base, sender:lid, text:'privado', savedName:'Familiar' }
+    await archive.ingest(profile,incoming)
+    await archive.ingest(profile,{ ...base, sender:'888@lid', id:'otro', text:'permitido', sentAt:now-10 })
+    const direct = { ...incoming, chatId:lid, isGroup:false, chatName:'Otro nombre', id:'directo' }
+    await archive.ingest(profile,direct)
+    await archive.ingest(profile,{ ...direct, id:'propio', sender:null, text:'respuesta privada' })
+    const client=await connect(profile)
+    const before=await list()
+    const person=before.entries.find(e=>e.label==='Familiar')
+    const group=before.entries.find(e=>e.category==='group')
+    assert.ok(before.entries.every(e=>e.allowed))
+    const page=await call(client,'list_chats',{limit:1})
+    const old=(await call(client,'search_messages',{...dateRange,query:'privado'})).results
+    assert.equal(old.length,2)
+    const wrong='dddddddd-1111-2222-3333-444444444444'
+    assert.equal(await list(wrong),null)
+    assert.equal(await change(before.version,[],[person.alias],wrong),false)
+    assert.equal(await change(before.version,[],['inventado']),false)
+    assert.equal(await change(before.version,[],[person.alias]),true)
+    assert.equal(await change(before.version,[person.alias],[]),false)
+    await archive.ingest(profile,{kind:'mapping',lid,pn})
+    await archive.ingest(profile,{...direct,chatId:pn,sender:pn,id:'nuevo'})
+    await archive.ingest(profile,{...incoming,id:'posterior'})
+    assert.equal((await call(client,'get_status',{})).authorized_chats,1)
+    assert.equal((await call(client,'list_chats',{})).results[0].messages,1)
+    assert.deepEqual((await call(client,'search_messages',{...dateRange,query:'privad'})).results,[])
+    assert.deepEqual((await call(client,'get_messages',{...dateRange,chat:group.alias})).results.map(r=>r.text),['permitido'])
+    assert.deepEqual((await call(client,'get_pending_replies',{include_groups:true})).results.map(r=>r.text),['permitido'])
+    for(const {chat,id} of old)
+      assert.ok((await client.callTool({name:'get_message_part',arguments:{chat,id}})).isError)
+    assert.ok((await client.callTool({name:'get_messages',arguments:{...dateRange,chat:person.alias}})).isError)
+    assert.ok((await client.callTool({name:'list_chats',arguments:{cursor:page.next_cursor}})).isError)
+    const after=await list()
+    const blocked=after.entries.find(e=>!e.allowed)
+    assert.notEqual(blocked.alias,person.alias)
+    assert.equal(await change(after.version,[blocked.alias],[group.alias]),true)
+    assert.equal((await call(client,'list_chats',{})).results[0].messages,3)
+    assert.equal((await call(client,'search_messages',{...dateRange,query:'privado'})).results.length,2)
+    assert.equal(await change((await list()).version,[group.alias],[]),true)
+    assert.equal((await call(client,'search_messages',{...dateRange,query:'privado'})).results.length,4)
+    await admin.query('DELETE FROM wa_control.links WHERE profile=$1',[profile])
+    await admin.query('DELETE FROM wa_identity.users WHERE id=$1',[owner])
+  })
+
   await t.test('La equivalencia reconcilia chats, autores y borrados de cada titular tras reiniciar', async () => {
     const [accountA, accountB] = await Promise.all(['alias-a','alias-b'].map(profile => archive.provision(profile)))
     const lid = '12345@lid'

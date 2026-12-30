@@ -20,6 +20,10 @@ export function render(title,body) {
   .error{background:#fff1ed;color:#8e2d17;padding:12px;border-radius:10px}.muted,small{font-size:.92em;color:#526960}
   .status{color:#08664e;font-size:.84em;font-weight:650}code,pre{white-space:pre-wrap;overflow-wrap:anywhere}
   img{display:block;width:min(100%,324px);margin:0 auto}output{display:block;text-align:center;font:700 29px monospace;letter-spacing:.1em}
+  .entry{display:flex;align-items:center;padding:12px 4px;margin:0;border-bottom:1px solid #e1e9e4;cursor:pointer}
+  .entry[hidden]{display:none}.entry input{flex:none}.entry small{display:block;font-weight:400}
+  .entry:has(input:not(:checked)){background:#fff3ec}.save{position:sticky;bottom:0;background:white;padding:6px 0}
+  button:disabled{background:#e8f1ed;color:#526960;cursor:default}
   :focus-visible{outline:3px solid #23836a;outline-offset:3px}hr{border:0;border-top:1px solid #e1e9e4;margin:16px 0}
   </style></head><body><header><svg aria-hidden="true" viewBox="0 0 40 40" fill="none">
   <rect width="40" height="40" rx="12" fill="#075745"/><path d="M10 11h20v14H18l-7 5V11M15 16h10m-10 4h6" stroke="white" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/></svg>Archivo familiar<small>Solo lectura</small></header>

@@ -32,6 +32,20 @@ Inicia la conexión desde la cuenta personal del asistente. Añade el servidor M
 
 ChatGPT y Claude tienen retornos preconfigurados. Para otro cliente compatible con descubrimiento, registro dinámico, OAuth 2.0 con PKCE S256 y MCP por HTTP, añade su URL **exacta** de retorno a `callbacks` en la configuración privada. Se admite HTTPS o HTTP en la dirección local de bucle. Revisa antes el proveedor. No uses comodines. El cliente debe admitir `none` o `client_secret_post`. La compatibilidad con todos los clientes no está garantizada. Consulta la [especificación de autorización MCP](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization).
 
+## Conexión con el asistente
+
+En el navegador de autorización, deja marcada **Mantener la conexión** si quieres que el asistente pueda renovar el acceso. El permiso de lectura sigue limitado a una hora por credencial. Cada renovación válida entrega otra credencial de renovación de un solo uso y reinicia el plazo de 30 días. Si quitas la marca o el cliente no admite renovación, la autorización dura como máximo una hora. En **Mis cuentas** verás el estado del permiso de cada aplicación, el vencimiento en UTC y, cuando se produzca, la última renovación. Puedes revocar los permisos en cualquier momento.
+
+Las autorizaciones anteriores conservan sus límites. Si aparece **Sin renovación**, vuelve a autorizar el conector en ChatGPT y mantén la casilla marcada. Esto no requiere otro QR de WhatsApp. El servidor admite clientes registrados con `refresh_token` aunque solo pidan `whatsapp.read`. El cliente tiene que guardar y utilizar la credencial emitida. Si vuelve a pedir acceso, comprueba el panel y consulta la [guía de OpenAI sobre renovación](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt).
+
+## Acceso a contactos
+
+En **Mis cuentas → Acceso a contactos** busca un nombre o filtra por tipo, desmarca las entradas que quieras ocultar y pulsa **Guardar cambios**. Todos los contactos nuevos se permiten por defecto. El filtro **Sin acceso** permite revisar y revertir la selección. Los cambios se aplican en PostgreSQL desde la siguiente consulta, para todos los clientes y administradores MCP de ese perfil. Solo el titular puede modificar las excepciones. El cambio invalida los cursores de paginación anteriores y mantiene las autorizaciones.
+
+- Desmarcar una persona oculta el chat directo completo y los mensajes identificados como suyos en grupos, incluidos los que lleguen después. Desmarcar un grupo oculta únicamente ese grupo.
+- La lista incluye los chats del archivo y las personas identificadas en grupos. Cuando falta un nombre, usa el seudónimo y el grupo de ejemplo. Una persona puede tener dos identificadores mientras WhatsApp no comunique su equivalencia. Si aparecen separados, desmarca ambos. Al unificarlos prevalece la restricción.
+- La captura y la conservación continúan. Volver a marcar la casilla da acceso al historial conservado. Las menciones, citas copiadas por otras personas, resultados de consultas ya iniciadas y textos ya entregados a un asistente pueden seguir visibles.
+
 ## Nombres de contactos
 
 El MCP da prioridad al nombre que guardaste en tu agenda cuando WhatsApp lo comparte con el dispositivo vinculado. Si ves un nombre de perfil, entra como titular en **Mis cuentas** y pulsa **Actualizar nombres de la agenda** con la sesión conectada. Espera al menos un minuto entre intentos. Haz otra consulta a tu asistente desde la primera página. El permiso MCP y la sesión de WhatsApp se mantienen.
@@ -138,7 +152,7 @@ El corte cierra el túnel y la web, mantiene disponible la escritura de los even
 ./prod estado
 ```
 
-Si se interrumpe la restauración, repite `./prod restaurar` con los mismos archivos. Un marcador impide arrancar el destino a medias. Si los datos discrepan, conserva el directorio para diagnóstico y vuelve a un destino vacío. La revisión aplica las bajas y el plazo de conservación más corto. Para una copia periódica antigua se necesita un inventario vigente de la misma instalación, posterior a la copia. Guarda también ese inventario fuera de la VM y actualízalo al cambiar bajas o plazos. Si lo has perdido, mantén el servicio privado hasta reconstruir esas decisiones de forma fiable.
+Si se interrumpe la restauración, repite `./prod restaurar` con los mismos archivos. Un marcador impide arrancar el destino a medias. Si los datos discrepan, conserva el directorio para diagnóstico y vuelve a un destino vacío. La revisión requiere el inventario de versión 3 generado con esta actualización. Aplica las bajas, el plazo de conservación más corto y la unión de las exclusiones de la copia y el inventario. Si se recupera una copia anterior, revisa las casillas antes de reautorizar el MCP. Para una copia periódica antigua se necesita un inventario vigente de la misma instalación, posterior a la copia. Guarda también ese inventario fuera de la VM y actualízalo al cambiar bajas, plazos o excepciones de contactos. Si lo has perdido, mantén el servicio privado hasta reconstruir esas decisiones de forma fiable.
 
 4. El destino arranca sin publicar. Revisa el dominio, las credenciales y los cambios posteriores a la copia. Contraseñas, segundo factor y códigos de recuperación vuelven a la fecha de la copia. Las sesiones web, invitaciones y permisos OAuth se descartan. Los números quedan en pausa.
 

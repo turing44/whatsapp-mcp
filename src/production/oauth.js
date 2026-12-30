@@ -117,13 +117,18 @@ export function oauth(app,{origin,pool,identity,callbacks=[]}) {
       const {params,clientId}=data
       const consumed=await db.query("DELETE FROM wa_control.oauth WHERE kind='ticket' AND digest=$1 AND expires>clock_timestamp()",[digest(ticket)])
       if(!consumed.rowCount) throw invalid()
-      const ttl=params.scopes.includes(offlineScope)?persistentSeconds:accessSeconds
+      // El cliente puede admitir refresh_token sin pedir el alcance OpenID
+      // offline_access. La renovación depende de la elección explícita del titular.
+      const rolling=data.canRenew===true && req.body.renew==='yes'
+      if(req.body.renew!==undefined && !rolling) throw invalid()
+      const granted=rolling?params.scopes:[readScope]
+      const ttl=rolling?persistentSeconds:accessSeconds
       await db.query(`UPDATE wa_control.oauth_grants SET revoked_at=clock_timestamp()
         WHERE actor=$1 AND client_id=$2 AND profile=$3 AND revoked_at IS NULL`,[actor.id,clientId,profile])
       const {rows:[grant]}=await db.query(`INSERT INTO wa_control.oauth_grants
-        (actor,client_id,profile,revision,redirect_uri,scopes,granted_at,expires_at)
-        VALUES ($1,$2,$3,$4,$5,$6,statement_timestamp(),statement_timestamp()+$7 * interval '1 second')
-        RETURNING id`,[actor.id,clientId,profile,link.revision,params.redirectUri,params.scopes,ttl])
+        (actor,client_id,profile,revision,redirect_uri,scopes,granted_at,expires_at,rolling)
+        VALUES ($1,$2,$3,$4,$5,$6,statement_timestamp(),statement_timestamp()+$7 * interval '1 second',$8)
+        RETURNING id`,[actor.id,clientId,profile,link.revision,params.redirectUri,granted,ttl,rolling])
       const code=key()
       await put(db,'code',code,{challenge:params.codeChallenge},90,{grant:grant.id})
       const redirect=new URL(params.redirectUri)
@@ -135,7 +140,7 @@ export function oauth(app,{origin,pool,identity,callbacks=[]}) {
   }
   async function activeCredential(db,kind,value) {
     if(typeof value!=='string' || !/^[\w-]{43}$/.test(value)) return
-    const {rows:[result]}=await db.query(`SELECT g.id,g.actor,g.profile,g.client_id,g.scopes,g.redirect_uri,
+    const {rows:[result]}=await db.query(`SELECT g.id,g.actor,g.profile,g.client_id,g.scopes,g.redirect_uri,g.rolling,
         o.payload, floor(extract(epoch FROM o.expires))::bigint AS expires,
         least($3,floor(extract(epoch FROM (g.expires_at-statement_timestamp()))))::integer AS lifetime
       FROM wa_control.oauth o JOIN wa_control.oauth_grants g ON o.grant_id=g.id
@@ -157,8 +162,14 @@ export function oauth(app,{origin,pool,identity,callbacks=[]}) {
         !await availableLink(db,hint.profile,hint.actor)) throw invalid()
       const g=await activeCredential(db,kind,value)
       if(!g || g.lifetime<=0 || (redirect && redirect!==g.redirect_uri) ||
-        (kind==='refresh' && !g.scopes.includes(offlineScope))) throw invalid()
+        (kind==='refresh' && !g.rolling && !g.scopes.includes(offlineScope))) throw invalid()
       const selected=agreedScopes(requested,g.scopes)
+      if(kind==='refresh' && g.rolling) {
+        const renewed=await db.query(`UPDATE wa_control.oauth_grants SET expires_at=clock_timestamp()+$2 * interval '1 second'
+          WHERE id=$1 AND revoked_at IS NULL AND expires_at>clock_timestamp()`,[g.id,persistentSeconds])
+        if(!renewed.rowCount) throw invalid()
+        g.lifetime=accessSeconds
+      }
       if(kind==='refresh') {
         await db.query("UPDATE wa_control.oauth SET spent_at=clock_timestamp() WHERE kind='refresh' AND digest=$1",[digest(value)])
       } else {
@@ -167,7 +178,10 @@ export function oauth(app,{origin,pool,identity,callbacks=[]}) {
       const access_token=key()
       const reply={access_token,expires_in:g.lifetime,token_type:'Bearer',scope:selected.join(' ')}
       await put(db,'access',access_token,{scopes:selected},g.lifetime,{grant:g.id})
-      if(selected.includes(offlineScope)) {
+      if(g.rolling || selected.includes(offlineScope)) {
+        // Un registro en uso tampoco debe caducar al cumplir un año.
+        if(g.rolling) await db.query(`UPDATE wa_control.oauth SET expires=clock_timestamp()+interval '365 days'
+          WHERE kind='client' AND digest=$1 AND expires>clock_timestamp()`,[digest(g.client_id)])
         reply.refresh_token=key()
         await put(db,'refresh',reply.refresh_token,{},persistentSeconds,{grant:g.id})
       }
@@ -201,7 +215,8 @@ export function oauth(app,{origin,pool,identity,callbacks=[]}) {
           actor=await identity.user(res.req,db)
           if(!actor) throw invalid()
         }
-        await put(db,'ticket',ticket,{params:{...params,scopes:selected},clientId:client.client_id,
+        const canRenew=client.grant_types?.includes('refresh_token') || selected.includes(offlineScope)
+        await put(db,'ticket',ticket,{canRenew,params:{...params,scopes:selected},clientId:client.client_id,
           browser:digest(browser)},900,{actor:actor?.id})
       })
       res.cookie('__Host-wa-auth',browser,{secure:true,httpOnly:true,sameSite:'lax',path:'/',maxAge:900000})

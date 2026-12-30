@@ -11,7 +11,9 @@ Esta versión incorpora las correcciones de la revisión de 0.4.0. El dominio y 
 
 ## Desde el móvil
 
-El navegador de autorización muestra el destino y el plazo. `whatsapp.read` permite leer hasta una hora. Si la aplicación pide también `offline_access` y lo autorizas, puede renovar durante un máximo de 30 días desde la autorización. Después hay que autorizar otra vez.
+En la versión inicial 0.5.0, el navegador de autorización muestra el destino y el plazo. `whatsapp.read` permite leer hasta una hora. Si la aplicación pide también `offline_access` y lo autorizas, puede renovar durante un máximo de 30 días desde la autorización. Después hay que autorizar otra vez.
+
+La actualización de la migración 009 incorpora **Acceso a contactos** y **Mantener la conexión**. El nuevo permiso caduca tras 30 días sin renovación. Los anteriores conservan su vencimiento. Consulta [la guía de producción](PRODUCCION.md#conexión-con-el-asistente).
 
 En **Seguridad de la cuenta** puedes cerrar una aplicación o usar **Cerrar todos mis accesos**. Cambiar la contraseña o activar el segundo factor también retira tus permisos MCP previos. Esto afecta a los accesos de esa identidad, incluidos los que haya autorizado como administradora. **Pausar y revocar accesos** bloquea un número para todos hasta que su titular lo reanude.
 

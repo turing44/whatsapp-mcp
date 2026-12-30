@@ -99,7 +99,7 @@ export function createArchiveTools(db, coverage, codec) {
         const result = await run(time_zone, args, paging)
         if (result.results) {
           const checkLayout = await db.query('SELECT wa.archive_layout() AS layout')
-          check(checkLayout.rows[0].layout === layout, 'El orden de los chats ha cambiado. Reinicia desde la primera página.')
+          check(checkLayout.rows[0].layout === layout, 'La lista de chats o sus permisos han cambiado. Reinicia desde la primera página.')
         }
         return { content: [{ type: 'text', text: JSON.stringify({ ...meta, ...result }) }] }
       } catch (error) {

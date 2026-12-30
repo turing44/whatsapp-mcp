@@ -237,6 +237,31 @@ try {
   assert.equal(updated.author_id, results[0].author_id)
   assert.equal(updated.from_me, false)
 
+  stage = 'restricciones MCP de contactos desde el móvil'
+  await page.goto(origin)
+  await page.getByRole('link', { name: 'Acceso a contactos' }).click()
+  const accessURL = page.url()
+  assert.equal((await administrator.context.request.get(accessURL)).status(), 404)
+  const contact = page.getByRole('checkbox', { name: /Contacto guardado/ })
+  assert.ok(await contact.isChecked())
+  await page.getByLabel('Buscar por nombre').fill('contacto guardado')
+  await contact.uncheck()
+  await page.getByLabel('Buscar por nombre').fill('sin coincidencias')
+  await page.getByText('Sin resultados con este filtro.').waitFor()
+  await page.getByRole('button', { name: /Guardar cambios/ }).click()
+  await page.getByText(/Cambios guardados/).waitFor()
+  await page.getByLabel('Mostrar').selectOption('hidden')
+  assert.equal(await contact.isChecked(), false)
+  const hidden = await mcp.callTool({ name: 'search_messages', arguments: { from: day, to: day, query: 'comida' } })
+  assert.deepEqual(JSON.parse(hidden.content[0].text).results, [])
+  await contact.check()
+  await page.getByRole('button', { name: /Guardar cambios/ }).click()
+  await page.waitForLoadState()
+  assert.ok(await contact.isChecked())
+  const visible = await mcp.callTool({ name: 'search_messages', arguments: { from: day, to: day, query: 'comida' } })
+  assert.equal(JSON.parse(visible.content[0].text).results.length, 1)
+  console.log('Filtro del titular con búsqueda, restricción y reactivación en la misma conexión.')
+
   stage = 'revocación desde el panel'
   await page.goto(origin)
   await page.getByText('Privacidad y conexión', { exact: true }).click()
@@ -266,8 +291,9 @@ try {
     return { grant_type: 'authorization_code', code: new URL(response.headers().location).searchParams.get('code'),
       code_verifier: verifier, redirect_uri: redirect }
   }
-  async function grant(browserPage, app, selectedProfile, scope) {
+  async function grant(browserPage, app, selectedProfile, scope, keep = true) {
     const verifier = await beginGrant(browserPage, app, scope)
+    if (!keep) await browserPage.getByLabel('Mantener la conexión').uncheck()
     const request = await approveGrant(browserPage, verifier, selectedProfile)
     const response = await exchange({ ...request, client_id: app })
     assert.equal(response.status(), 200)
@@ -288,10 +314,22 @@ try {
 
   stage = 'alcances, caducidad y revocación OAuth'
   for (const requested of ['whatsapp.read', null]) {
-    const readOnly = await grant(page, client_id, profile, requested)
+    const readOnly = await grant(page, client_id, profile, requested, false)
     assert.equal(readOnly.scope, 'whatsapp.read')
     assert.ok(!Object.hasOwn(readOnly, 'refresh_token'))
     assert.ok(await canRead(readOnly.access_token))
+    const chatgpt = await grant(page, client_id, profile, requested)
+    assert.equal(chatgpt.scope, 'whatsapp.read')
+    assert.ok(chatgpt.refresh_token)
+    assert.equal((await refresh(chatgpt, client_id, 'whatsapp.read offline_access')).status(), 400)
+    await pool.query("UPDATE wa_control.oauth SET expires=now()-interval '1 second' WHERE kind='access'")
+    assert.equal(await canRead(chatgpt.access_token), false)
+    const next = await (await refresh(chatgpt, client_id, 'whatsapp.read')).json()
+    assert.ok(next.refresh_token && next.refresh_token !== chatgpt.refresh_token)
+    assert.ok(await canRead(next.access_token))
+    await page.goto(origin)
+    await page.getByText(/Última renovación/).waitFor()
+    assert.equal((await refresh(chatgpt)).status(), 400)
   }
   const persistent = await grant(page, client_id, profile)
   const { rows: [deadline] } = await pool.query(`SELECT id, expires_at, extract(epoch FROM expires_at-granted_at)::int AS seconds
@@ -301,11 +339,11 @@ try {
   const attempts = await Promise.all([refresh(persistent), refresh(persistent)])
   assert.deepEqual(attempts.map(response => response.status()).sort(), [200,400])
   const renewed = await attempts.find(response => response.ok()).json()
-  const { rows: [unchanged] } = await pool.query('SELECT expires_at FROM wa_control.oauth_grants WHERE id=$1', [deadline.id])
-  assert.deepEqual(unchanged.expires_at, deadline.expires_at)
+  const { rows: [extended] } = await pool.query('SELECT expires_at FROM wa_control.oauth_grants WHERE id=$1', [deadline.id])
+  assert.ok(extended.expires_at > deadline.expires_at)
   await pool.query("UPDATE wa_control.oauth_grants SET expires_at=now()+interval '60 seconds' WHERE id=$1", [deadline.id])
   const last = await (await refresh(renewed)).json()
-  assert.ok(last.expires_in > 0 && last.expires_in <= 60)
+  assert.equal(last.expires_in, 3600)
   const [rotation, revoked] = await Promise.all([refresh(last), revoke(persistent.refresh_token)])
   assert.equal(revoked.status(), 200)
   for (const tokens of [persistent, renewed, last]) assert.equal(await canRead(tokens.access_token), false)

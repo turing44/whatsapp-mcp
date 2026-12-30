@@ -19,8 +19,8 @@ if [[ $action == ayuda ]]; then
 ./prod estado                           Comprobar servicios, túnel y última copia
 ./prod corte                            Detener la fuente y producir la última copia de migración
 ./prod cancelar-corte                   Volver a habilitar el arranque en la fuente
-./prod privacidad                       Exportar bajas y plazos vigentes para una restauración
-./prod revisar FICHERO                  Aplicar bajas y plazos antes de publicar
+./prod privacidad                       Exportar bajas, exclusiones y plazos vigentes para una restauración
+./prod revisar FICHERO                  Aplicar bajas, exclusiones y plazos antes de publicar
 ./prod publicar                         Publicar el túnel tras una restauración
 ./prod verificar COPIA CLAVE            Ensayar la recuperación en un destino desechable
 ./prod parar                            Apagar sin borrar datos
@@ -594,12 +594,15 @@ case "$action" in
     fi
     sql <<SQL
 SELECT jsonb_build_object(
-  'version', 2, 'source_id', '${fingerprint%% *}', 'cut', '$cut_digest',
+  'version', 3, 'source_id', '${fingerprint%% *}', 'cut', '$cut_digest',
   'issued_at', floor(extract(epoch from statement_timestamp()))::bigint,
   'users', (SELECT coalesce(jsonb_agg(jsonb_build_object('id',id,'disabled',disabled_at IS NOT NULL) ORDER BY id),'[]')
             FROM wa_identity.users),
   'profiles', (SELECT coalesce(jsonb_agg(jsonb_build_object('profile',l.profile,'owner_id',l.owner_id,
-      'days',least(l.retention,a.retention_days),'active',coalesce(a.active,false)) ORDER BY l.profile),'[]')
+      'days',least(l.retention,a.retention_days),'active',coalesce(a.active,false),
+      'excluded',ARRAY(SELECT e.alias FROM wa.mcp_exclusions e WHERE e.account_id=a.id
+        UNION SELECT k.lid_alias FROM wa.contact_aliases k JOIN wa.mcp_exclusions e
+          ON e.account_id=k.account_id AND e.alias=k.pn_alias WHERE k.account_id=a.id)) ORDER BY l.profile),'[]')
                FROM wa_control.links l LEFT JOIN wa.accounts a USING(profile))
 );
 SQL
@@ -615,10 +618,11 @@ SQL
     done
     database
     trap 'stop db' EXIT
+    migrate
     { printf '\\set manifest %s\n' "$manifest"; cat scripts/restore-privacy.sql; } | sql >/dev/null
     rm -- "$data/checks/review"
     sync -f "$data/checks"
-    echo 'Bajas y plazos aplicados. Revisa las credenciales antes de ejecutar ./prod publicar.'
+    echo 'Bajas, exclusiones y plazos aplicados. Revisa las credenciales antes de ejecutar ./prod publicar.'
     ;;
   publicar)
     [[ -e $data/checks/unpublished && -s $data/config/tunnel/token ]] ||
